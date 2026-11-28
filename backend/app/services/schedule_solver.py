@@ -652,7 +652,9 @@ class ScheduleOptimizerEngine:
 
                         rest_minutes = (1440 + spec2.start_min) - spec1.end_min
                         violates_11h_rest = rest_minutes < 11 * 60
-                        violates_employee_day = spec2.start_min < spec1.start_min
+                        # Naruszenie doby pracowniczej dotyczy tylko cofania typu zmiany (s1 != s2, np. ZAMKNIECIE -> SRODEK),
+                        # nigdy tego samego typu zmiany (np. Sobota ZAMKNIECIE 14:30 -> Niedziela ZAMKNIECIE 14:00)
+                        violates_employee_day = (s1 != s2) and (spec2.start_min < spec1.start_min)
 
                         if violates_11h_rest:
                             # 11h odpoczynku dobowego jest ZAWSZE bezwzględnie twarde (nawet w Kroku 3)
@@ -665,13 +667,13 @@ class ScheduleOptimizerEngine:
                                     shift_vars[(e_idx, d_idx, s1)] + shift_vars[(e_idx, d_idx + 1, s2)] <= 1
                                 )
                             else:
-                                # W Kroku 3 jeśli przerwa >= 11h (np. Sobota 23:00 -> Niedziela 10:00 = 11h przerwy),
-                                # dopuszczamy ze zmienną kary, aby nie zostawić pustego otwarcia sklepu
+                                # W Kroku 3 jeśli przerwa >= 11h, nakładamy jedynie lekką karę (-35 pkt),
+                                # aby NIGDY nie nadpisywała ona preferencji pracownika na RANEK lub ZAMKNIECIE (+/- 350 pkt)!
                                 emp_day_viol = model.NewBoolVar(f"emp_day_v_e{e_idx}_d{d_idx}_{s1.value}_{s2.value}")
                                 model.Add(
                                     shift_vars[(e_idx, d_idx, s1)] + shift_vars[(e_idx, d_idx + 1, s2)] - 1 <= emp_day_viol
                                 )
-                                kp_soft_penalty_terms.append(emp_day_viol * (-500 * SCALE))
+                                kp_soft_penalty_terms.append(emp_day_viol * (-35 * SCALE))
 
             # 5b. Maksymalny ciąg dni pracy: max 5 dni z rzędu (w każdym oknie 6 dni <= 5 dni pracy)
             if num_days >= 6:
@@ -799,7 +801,7 @@ class ScheduleOptimizerEngine:
         for e_idx in range(len(employees)):
             objective_terms.append(abs_target_diff_vars[e_idx] * (-WEIGHT_TARGET_HOURS))
 
-        # 1b. Waga 250: Ręcznie zgłoszone dyspozycje na konkretną zmianę w danym dniu (requested_shifts)
+        # 1b. Waga 500: Ręcznie zgłoszone dyspozycje na konkretną zmianę w danym dniu (requested_shifts)
         for e_idx, emp in enumerate(employees):
             if emp.requested_shifts:
                 for d_idx, d in enumerate(self.days):
@@ -807,23 +809,48 @@ class ScheduleOptimizerEngine:
                     if req_s is not None:
                         for s_type in self.ALL_SHIFTS:
                             if s_type == req_s:
-                                objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (250 * SCALE))
+                                objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (500 * SCALE))
                             else:
-                                objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (-80 * SCALE))
+                                objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (-500 * SCALE))
 
-        # 2. Waga 50: Dopasowanie do preferencji zmianowych pracowników
+        # 2. Silne dopasowanie do stałych preferencji zmianowych pracowników (Moje Preferencje):
+        #    Premia +300 pkt za zmianę zgodną z preferencją ORAZ silna kara -400 pkt za zmianę przeciwstawną
+        #    (np. zakaz wstawiania RANEK osobie z preferencją ZAMKNIECIE i odwrotnie, o ile jest ktokolwiek inny!)
         pref_map = {
             ShiftPreference.PREFER_RANEK: SolverShiftType.RANEK,
             ShiftPreference.PREFER_SRODEK: SolverShiftType.SRODEK,
             ShiftPreference.PREFER_ZAMKNIECIE: SolverShiftType.ZAMKNIECIE,
         }
         for e_idx, emp in enumerate(employees):
-            preferred_shift = pref_map.get(emp.preferences)
-            if preferred_shift is not None:
-                for d_idx in range(num_days):
-                    objective_terms.append(
-                        shift_vars[(e_idx, d_idx, preferred_shift)] * (WEIGHT_SHIFT_PREFERENCE * SCALE)
-                    )
+            emp_pref_set: Set[SolverShiftType] = set(emp.preferred_shifts or [])
+            mapped_single = pref_map.get(emp.preferences)
+            if mapped_single is not None:
+                emp_pref_set.add(mapped_single)
+
+            # Jeśli zaznaczono wszystkie 3 zmiany lub żadnej -> brak preferencji
+            if not emp_pref_set or len(emp_pref_set) >= 3:
+                continue
+
+            for d_idx, d in enumerate(self.days):
+                # Jeśli w tym dniu pracownik podał jednorazową dyspozycję na inną zmianę, priorytet ma punkt 1b
+                if emp.requested_shifts and d.isoformat() in emp.requested_shifts:
+                    continue
+
+                for s_type in self.ALL_SHIFTS:
+                    if s_type in emp_pref_set:
+                        objective_terms.append(
+                            shift_vars[(e_idx, d_idx, s_type)] * (300 * SCALE)
+                        )
+                    else:
+                        # Sprawdź czy to zmiana skrajnie przeciwstawna (RANEK przy preferencji ZAMKNIECIE lub odwrotnie)
+                        is_opposite_extreme = (
+                            (s_type == SolverShiftType.RANEK and SolverShiftType.ZAMKNIECIE in emp_pref_set)
+                            or (s_type == SolverShiftType.ZAMKNIECIE and SolverShiftType.RANEK in emp_pref_set)
+                        )
+                        penalty_pts = -400 if is_opposite_extreme else -100
+                        objective_terms.append(
+                            shift_vars[(e_idx, d_idx, s_type)] * (penalty_pts * SCALE)
+                        )
 
         # 3. Waga 30: Sprawiedliwy podział weekendów (Soboty i Niedziele handlowe)
         weekend_day_indices = [

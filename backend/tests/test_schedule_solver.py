@@ -944,4 +944,98 @@ def test_understaffed_store_never_skips_critical_ranek_or_zamkniecie_shifts():
         assert len(day_sched["ZAMKNIECIE"]) >= 1, f"Pominięto zmianę kluczową ZAMKNIECIE w dniu {d_str}!"
 
 
+def test_preference_closing_never_assigned_morning_and_vice_versa_full_month():
+    """
+    Weryfikuje, że w pełnym 31-dniowym miesiącu (nawet przy różnych długościach zmian 8.5h vs 8.75h,
+    dostawach i krótszych niedzielach):
+    - Osoby z preferencją na ZAMKNIECIE nie dostają zmian RANEK,
+    - Osoby z preferencją na RANEK nie dostają zmian ZAMKNIECIE.
+    """
+    shifts = _fractional_shifts()  # RANEK 8.5h, SRODEK 8.0h, ZAMKNIECIE 8.75h
+    deliveries = [
+        DeliverySlot(day_of_week=1, required_middle_staff=1),
+        DeliverySlot(day_of_week=4, required_middle_staff=1),
+    ]
+
+    employees = [
+        EmployeeInput(
+            id="morn_1",
+            first_name="Anna",
+            last_name="Poranna",
+            contract_type=SolverContractType.UOP,
+            fte=1.0,
+            target_hours=153.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_RANEK,
+        ),
+        EmployeeInput(
+            id="morn_2",
+            first_name="Beata",
+            last_name="Ranna",
+            contract_type=SolverContractType.UZ,
+            min_hours=80.0,
+            max_hours=150.0,
+            target_hours=119.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_RANEK,
+        ),
+        EmployeeInput(
+            id="close_1",
+            first_name="Cezary",
+            last_name="Wieczorny",
+            contract_type=SolverContractType.UOP,
+            fte=1.0,
+            target_hours=157.5,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_ZAMKNIECIE,
+        ),
+        EmployeeInput(
+            id="close_2",
+            first_name="Damian",
+            last_name="Zamykający",
+            contract_type=SolverContractType.UZ,
+            min_hours=80.0,
+            max_hours=155.0,
+            target_hours=122.5,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_ZAMKNIECIE,
+        ),
+        EmployeeInput(
+            id="mid_sklep",
+            first_name="Ewa",
+            last_name="Środkowa",
+            contract_type=SolverContractType.UZ,
+            min_hours=40.0,
+            max_hours=96.0,
+            target_hours=64.0,
+            role_permissions=RolePermission.SKLEP,
+            preferences=ShiftPreference.PREFER_SRODEK,
+        ),
+    ]
+
+    request = ScheduleGenerationRequest(
+        period="2027-01",
+        shifts=shifts,
+        deliveries=deliveries,
+        employees=employees,
+        strict_audit=False,
+    )
+
+    engine = ScheduleOptimizerEngine(request)
+    response = engine.generate()
+
+    assert response.is_feasible is True
+
+    for a in response.assignments:
+        if a.employee_id in ("morn_1", "morn_2"):
+            assert a.shift_type != SolverShiftType.ZAMKNIECIE, (
+                f"Osoba z preferencją RANEK ({a.employee_id}) otrzymała ZAMKNIECIE w dniu {a.date}!"
+            )
+        if a.employee_id in ("close_1", "close_2"):
+            assert a.shift_type != SolverShiftType.RANEK, (
+                f"Osoba z preferencją ZAMKNIECIE ({a.employee_id}) otrzymała RANEK w dniu {a.date}!"
+            )
+
+
+
 

@@ -346,18 +346,20 @@ class UserPreferences(BaseModel):
     def validate_preferred_shifts(cls, v):
         if v is None:
             return []
+        if isinstance(v, str):
+            v = [v]
         if not isinstance(v, list):
             return []
 
         mapped_list = []
         for item in v:
             if isinstance(item, str):
-                item_lower = item.lower()
-                if item_lower in ["rano", "poranna", "morning", "zmiana poranna", "ranki"]:
+                item_lower = item.strip().lower()
+                if item_lower in ["rano", "ranek", "poranna", "morning", "zmiana poranna", "ranki", "r", "prefer_ranek"]:
                     mapped_list.append(ShiftType.MORNING)
-                elif item_lower in ["środek", "pośrednia", "middle", "zmiana środkowa"]:
+                elif item_lower in ["środek", "srodek", "środki", "srodki", "pośrednia", "posrednia", "middle", "mid", "zmiana środkowa", "zmiana srodkowa", "międzyzmiana", "miedzyzmiana", "m", "prefer_srodek"]:
                     mapped_list.append(ShiftType.MIDDLE)
-                elif item_lower in ["wieczór", "zamykająca", "closing", "zmiana zamykająca", "zamknięcie", "zetki", "zamknięcia"]:
+                elif item_lower in ["wieczór", "wieczor", "zamykająca", "zamykajaca", "closing", "zmiana zamykająca", "zmiana zamykajaca", "zamknięcie", "zamkniecie", "zetki", "zetka", "zamknięcia", "zamkniecia", "popołudnie", "popoludnie", "z", "prefer_zamkniecie"]:
                     mapped_list.append(ShiftType.CLOSING)
                 else:
                     for e in ShiftType:
@@ -1024,6 +1026,10 @@ class EmployeeInput(BaseModel):
     leaves: List[date] = Field(default_factory=list, description="Daty urlopów i zwolnień L4")
     unavailability: List[UnavailabilitySlot] = Field(default_factory=list, description="Dni lub przedziały godzinowe braku dyspozycyjności")
     preferences: ShiftPreference = ShiftPreference.NO_PREFERENCE
+    preferred_shifts: List[SolverShiftType] = Field(
+        default_factory=list,
+        description="Lista preferowanych typów zmian pracownika (np. [ZAMKNIECIE] lub [RANEK])"
+    )
     requested_shifts: Dict[str, SolverShiftType] = Field(
         default_factory=dict,
         description="Mapa data (YYYY-MM-DD) -> zgłoszona zmiana z ręcznej dyspozycji pracownika"

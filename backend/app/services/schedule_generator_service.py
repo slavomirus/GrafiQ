@@ -398,11 +398,11 @@ class ScheduleGenerator:
         if not name or not isinstance(name, str):
             return None
         n = name.lower().strip()
-        if n in ["morning", "rano", "poranna", "ranki", "zmiana poranna"]:
+        if n in ["morning", "rano", "ranek", "poranna", "ranki", "zmiana poranna", "r", "prefer_ranek"]:
             return schemas.ShiftType.MORNING.value
-        if n in ["middle", "środek", "pośrednia", "zmiana środkowa"]:
+        if n in ["middle", "mid", "środek", "srodek", "środki", "srodki", "pośrednia", "posrednia", "zmiana środkowa", "zmiana srodkowa", "międzyzmiana", "miedzyzmiana", "m", "prefer_srodek"]:
             return schemas.ShiftType.MIDDLE.value
-        if n in ["closing", "wieczór", "zamykająca", "zamknięcia", "zamknięcie", "zetki", "zmiana zamykająca"]:
+        if n in ["closing", "wieczór", "wieczor", "zamykająca", "zamykajaca", "zamknięcia", "zamkniecia", "zamknięcie", "zamkniecie", "zetki", "zetka", "zmiana zamykająca", "zmiana zamykajaca", "popołudnie", "popoludnie", "z", "prefer_zamkniecie"]:
             return schemas.ShiftType.CLOSING.value
         # Spróbuj dopasować bezpośrednio do wartości enuma
         for st in schemas.ShiftType:
@@ -410,16 +410,33 @@ class ScheduleGenerator:
                 return st.value
         return None
 
-    def _normalize_preferences(self, raw_prefs: dict) -> dict:
+    def _normalize_preferences(self, raw_prefs: Any) -> dict:
         """Normalizuje surowe preferencje z bazy danych do spójnego formatu."""
+        if isinstance(raw_prefs, str):
+            import json
+            try:
+                raw_prefs = json.loads(raw_prefs)
+            except Exception:
+                raw_prefs = {}
+        if not isinstance(raw_prefs, dict):
+            raw_prefs = {}
+
         normalized = dict(raw_prefs)
 
-        # Normalizacja preferred_shifts
-        raw_shifts = raw_prefs.get("preferred_shifts", [])
+        # Normalizacja preferred_shifts (obsługa snake_case, camelCase oraz pojedynczego stringa)
+        raw_shifts = (
+            raw_prefs.get("preferred_shifts")
+            or raw_prefs.get("preferredShifts")
+            or raw_prefs.get("preferred_shift")
+            or raw_prefs.get("shift_preference")
+            or []
+        )
+        if isinstance(raw_shifts, str):
+            raw_shifts = [raw_shifts]
         if isinstance(raw_shifts, list):
             norm_shifts = []
             for s in raw_shifts:
-                mapped = self._normalize_shift_name(s)
+                mapped = self._normalize_shift_name(str(s))
                 if mapped and mapped not in norm_shifts:
                     norm_shifts.append(mapped)
             normalized["preferred_shifts"] = norm_shifts
@@ -1022,14 +1039,45 @@ class ScheduleGenerator:
             solver_employees: List[schemas.EmployeeInput] = []
             for emp in self.employees:
                 c_type = schemas.SolverContractType.UOP if emp.is_uop else schemas.SolverContractType.UZ
-                pref_list = emp.preferences.get("preferred_shifts", [])
+                pref_list = emp.preferences.get("preferred_shifts", []) or []
+
+                emp_req_shifts: Dict[str, schemas.SolverShiftType] = {}
+                for r_date, r_shift_str in (emp.requested_shifts or {}).items():
+                    mapped_s = req_shift_map.get(r_shift_str)
+                    if mapped_s is not None:
+                        emp_req_shifts[r_date.isoformat()] = mapped_s
+
+                mapped_pref_shifts: List[schemas.SolverShiftType] = []
+                for p_str in pref_list:
+                    ms = req_shift_map.get(p_str)
+                    if ms is not None and ms not in mapped_pref_shifts:
+                        mapped_pref_shifts.append(ms)
+
+                # Jeśli pracownik nie zapisał globalnych preferencji w profilu, ale w kalendarzu dyspozycji
+                # zgłaszał wyłącznie jedną zmianę (np. same ZAMKNIECIE lub same RANEK), wywnioskuj tę preferencję!
+                if not mapped_pref_shifts and emp_req_shifts:
+                    unique_req_types = set(emp_req_shifts.values())
+                    if len(unique_req_types) == 1:
+                        mapped_pref_shifts = [next(iter(unique_req_types))]
+
                 pref_enum = schemas.ShiftPreference.NO_PREFERENCE
-                if schemas.ShiftType.MORNING.value in pref_list:
-                    pref_enum = schemas.ShiftPreference.PREFER_RANEK
-                elif schemas.ShiftType.MIDDLE.value in pref_list:
-                    pref_enum = schemas.ShiftPreference.PREFER_SRODEK
-                elif schemas.ShiftType.CLOSING.value in pref_list:
-                    pref_enum = schemas.ShiftPreference.PREFER_ZAMKNIECIE
+                if len(mapped_pref_shifts) == 1:
+                    only_p = mapped_pref_shifts[0]
+                    if only_p == schemas.SolverShiftType.RANEK:
+                        pref_enum = schemas.ShiftPreference.PREFER_RANEK
+                    elif only_p == schemas.SolverShiftType.SRODEK:
+                        pref_enum = schemas.ShiftPreference.PREFER_SRODEK
+                    elif only_p == schemas.SolverShiftType.ZAMKNIECIE:
+                        pref_enum = schemas.ShiftPreference.PREFER_ZAMKNIECIE
+                elif len(mapped_pref_shifts) == 2:
+                    # Ostatnio dodana preferencja jako główna, a pełna lista 2 zmian trafia do preferred_shifts
+                    last_p = mapped_pref_shifts[-1]
+                    if last_p == schemas.SolverShiftType.RANEK:
+                        pref_enum = schemas.ShiftPreference.PREFER_RANEK
+                    elif last_p == schemas.SolverShiftType.SRODEK:
+                        pref_enum = schemas.ShiftPreference.PREFER_SRODEK
+                    elif last_p == schemas.SolverShiftType.ZAMKNIECIE:
+                        pref_enum = schemas.ShiftPreference.PREFER_ZAMKNIECIE
 
                 emp_leaves = sorted(leave_dates_by_user.get(emp.id, set()))
                 emp_unav: List[schemas.UnavailabilitySlot] = []
@@ -1048,12 +1096,6 @@ class ScheduleGenerator:
                             )
                         )
 
-                emp_req_shifts: Dict[str, schemas.SolverShiftType] = {}
-                for r_date, r_shift_str in (emp.requested_shifts or {}).items():
-                    mapped_s = req_shift_map.get(r_shift_str)
-                    if mapped_s is not None:
-                        emp_req_shifts[r_date.isoformat()] = mapped_s
-
                 solver_employees.append(
                     schemas.EmployeeInput(
                         id=emp.id,
@@ -1068,6 +1110,7 @@ class ScheduleGenerator:
                         leaves=emp_leaves,
                         unavailability=emp_unav,
                         preferences=pref_enum,
+                        preferred_shifts=mapped_pref_shifts,
                         requested_shifts=emp_req_shifts,
                     )
                 )

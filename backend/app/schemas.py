@@ -1145,6 +1145,10 @@ class ScheduleGenerationRequest(BaseModel):
         default_factory=dict,
         description="Opcjonalne nadpisanie godzin zmian dla konkretnych dat YYYY-MM-DD (np. niedziele i święta)"
     )
+    daily_min_staff: Dict[str, Dict[str, int]] = Field(
+        default_factory=dict,
+        description="Opcjonalne nadpisanie minimalnej obsady zmian dla konkretnych dat YYYY-MM-DD (np. dni zmiany promocji)"
+    )
     strict_audit: bool = Field(
         default=True,
         description="Czy zatrzymywać solver na Kroku 1 (Pre-walidacja) w razie wykrycia konfliktu. Gdy False, uruchamia Krok 3 (Fallback), aby zawsze obsadzić kluczowe zmiany."

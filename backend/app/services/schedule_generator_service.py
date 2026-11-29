@@ -883,7 +883,9 @@ class ScheduleGenerator:
                             emp_list.append({
                                 "id": emp.id,
                                 "first_name": emp.first_name,
-                                "last_name": emp.last_name
+                                "last_name": emp.last_name,
+                                "start_time": assigned.time_range.start.strftime("%H:%M"),
+                                "end_time": assigned.time_range.end.strftime("%H:%M"),
                             })
                 
                 if emp_list:
@@ -947,6 +949,9 @@ class ScheduleGenerator:
         try:
             closed_dates: List[date] = []
             daily_shift_hours: Dict[str, Dict[str, Tuple[str, str]]] = {}
+            daily_min_staff: Dict[str, Dict[str, int]] = {}
+            closing_base_staff = max(1, int(self.store_settings.get("employees_per_closing_shift", 1)))
+            promo_staff_cfg = int(self.store_settings.get("employees_on_promo_change", 2) or 2)
             curr = start_date
             while curr <= end_date:
                 d_str = curr.strftime("%Y-%m-%d")
@@ -961,6 +966,12 @@ class ScheduleGenerator:
                         schemas.SolverShiftType.SRODEK.value: (m_s, m_e),
                         schemas.SolverShiftType.ZAMKNIECIE.value: (z_s, z_e),
                     }
+                    # W dni zmiany promocji (co 14 dni) zwiększamy wymaganą obsadę zmiany ZAMKNIECIE (np. 14:30-23:00 x 2)
+                    is_promo_change_day = (curr - PROMO_REFERENCE_DATE).days % 14 == 0
+                    if is_promo_change_day and promo_staff_cfg > closing_base_staff:
+                        daily_min_staff[d_str] = {
+                            schemas.SolverShiftType.ZAMKNIECIE.value: promo_staff_cfg
+                        }
                 curr += timedelta(days=1)
 
             shift_hours_cfg = self.store_settings.get("shift_hours", {})
@@ -1124,6 +1135,7 @@ class ScheduleGenerator:
                 employees=solver_employees,
                 nominal_monthly_hours=full_uop_hours,
                 daily_shift_hours=daily_shift_hours,
+                daily_min_staff=daily_min_staff,
                 strict_audit=False,
             )
 

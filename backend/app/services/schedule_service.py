@@ -426,16 +426,18 @@ async def update_shift_hours(db: motor.motor_asyncio.AsyncIOMotorDatabase, shift
             matched_key = k
             break
 
-    # Aktualizacja godzin w obiekcie grafiku (db.schedules / db.schedules_drafts)
-    update_path_start = f"schedule.{date_str}.{matched_key}.start_time"
-    update_path_end = f"schedule.{date_str}.{matched_key}.end_time"
+    # Aktualizacja godzin w obiekcie grafiku: jeśli w zmianie jest więcej niż 1 pracownik (np. zmiana promocji
+    # 14:30-23:00 oraz 17:00-23:00), nie nadpisujemy godzin całej grupy przy edycji pojedynczej osoby!
+    existing_emps = day_schedule.get(matched_key, {}).get("employees", []) if isinstance(day_schedule.get(matched_key), dict) else []
+    if not user_id_str or len(existing_emps) <= 1:
+        update_path_start = f"schedule.{date_str}.{matched_key}.start_time"
+        update_path_end = f"schedule.{date_str}.{matched_key}.end_time"
+        await collection.update_one(
+            {"_id": schedule["_id"]},
+            {"$set": {update_path_start: start_time_str, update_path_end: end_time_str}}
+        )
 
-    await collection.update_one(
-        {"_id": schedule["_id"]},
-        {"$set": {update_path_start: start_time_str, update_path_end: end_time_str}}
-    )
-
-    # Jeśli zmiana dotyczy konkretnego pracownika, aktualizujemy także jego wpis w tablicy employees
+    # Jeśli zmiana dotyczy konkretnego pracownika, aktualizujemy jego wpis w tablicy employees
     if user_id_str:
         user_oid = ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None
         await collection.update_one(
@@ -581,13 +583,15 @@ async def publish_schedule_draft(db: motor.motor_asyncio.AsyncIOMotorDatabase, d
 
             for employee in shift_details.get("employees", []):
                 try:
+                    emp_s_time = (employee.get("start_time") if isinstance(employee, dict) else None) or shift_details.get("start_time", "00:00")
+                    emp_e_time = (employee.get("end_time") if isinstance(employee, dict) else None) or shift_details.get("end_time", "00:00")
                     flat_shifts_to_insert.append({
                         "franchise_code": franchise_code,
                         "user_id": ObjectId(employee["id"]),
                         "date": current_date,
                         "shift_name": shift_name,
-                        "start_time": shift_details.get("start_time", "00:00"),
-                        "end_time": shift_details.get("end_time", "00:00"),
+                        "start_time": emp_s_time,
+                        "end_time": emp_e_time,
                         "published_at": published_at,
                         "published_by": published_by
                     })
@@ -694,6 +698,8 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
                         for emp in employees:
                             user_id = emp.get("id") if isinstance(emp, dict) else emp
                             if user_id:
+                                emp_start = (emp.get("start_time") if isinstance(emp, dict) else None) or start_iso
+                                emp_end = (emp.get("end_time") if isinstance(emp, dict) else None) or end_iso
                                 raw_id = f"{schedule['id']}:{date_str}:{shift_name}:{user_id}"
                                 shift_id = base64.b64encode(raw_id.encode('utf-8')).decode('utf-8')
                                 
@@ -701,8 +707,8 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
                                     "shift_id": shift_id,
                                     "user_id": user_id,
                                     "shift_type": shift_name,
-                                    "start_time": start_iso,
-                                    "end_time": end_iso
+                                    "start_time": emp_start,
+                                    "end_time": emp_end
                                 }
                                 
                                 if user_id in user_map:
@@ -815,16 +821,20 @@ async def add_shift_to_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, sc
                 {"$pull": {f"schedule.{date_str}.{k}.employees": pf}}
             )
 
-    update_ops = {
-        f"schedule.{date_str}.{shift_key}.start_time": start_time_str,
-        f"schedule.{date_str}.{shift_key}.end_time": end_time_str,
-    }
+    existing_bucket = day_sched.get(shift_key, {}) if isinstance(day_sched, dict) else {}
+    existing_emps_in_bucket = existing_bucket.get("employees", []) if isinstance(existing_bucket, dict) else []
+    update_ops = {}
+    if not existing_emps_in_bucket or not existing_bucket.get("start_time"):
+        update_ops[f"schedule.{date_str}.{shift_key}.start_time"] = start_time_str
+        update_ops[f"schedule.{date_str}.{shift_key}.end_time"] = end_time_str
+
+    update_doc = {"$push": {f"schedule.{date_str}.{shift_key}.employees": emp_obj}}
+    if update_ops:
+        update_doc["$set"] = update_ops
+
     await collection.update_one(
         {"_id": sched_id},
-        {
-            "$set": update_ops,
-            "$push": {f"schedule.{date_str}.{shift_key}.employees": emp_obj}
-        }
+        update_doc
     )
 
     if not is_draft:

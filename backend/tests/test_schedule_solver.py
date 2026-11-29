@@ -1127,6 +1127,12 @@ def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_delive
         ),
     ]
 
+    promo_days = {"2027-01-05", "2027-01-19"}
+    daily_min_staff = {
+        d_iso: {"ZAMKNIECIE": 2}
+        for d_iso in promo_days
+    }
+
     request = ScheduleGenerationRequest(
         period="2027-01",
         shifts=shifts,
@@ -1134,6 +1140,7 @@ def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_delive
         employees=employees,
         nominal_monthly_hours=152.0,
         daily_shift_hours=daily_shift_hours,
+        daily_min_staff=daily_min_staff,
         strict_audit=False,
         max_solve_time_seconds=3.0,
     )
@@ -1143,10 +1150,13 @@ def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_delive
 
     assert response.is_feasible is True
 
-    # 1. Weryfikacja godzin UoP (~152h, nigdy 180h) oraz UZ (<= 140h i <= 80h, nigdy 147h ani 220h)
+    # 1. Weryfikacja progów godzin UoP (>= 152h w Progu 1 do +1 zmiany 160.5h, nigdy <152h ani 180h)
+    #    oraz UZ (<= 140h i <= 80h, nigdy 147h ani 220h)
     for emp_id in ("uop_1", "uop_close", "uop_morn"):
         w_h = response.hours_summary[emp_id].worked_hours
-        assert 145.0 <= w_h <= 156.0, f"Pracownik UoP {emp_id} otrzymał nieprawidłową liczbę godzin: {w_h}h (cel: 152h)"
+        assert 152.0 <= w_h <= 160.5, (
+            f"Pracownik UoP {emp_id} powinien wyrobić pełny etat w Progu 1 (152.0h..160.5h), otrzymał: {w_h}h"
+        )
 
     assert response.hours_summary["uz_140"].worked_hours <= 140.0, (
         f"Pracownik UZ 140h przekroczył limit: {response.hours_summary['uz_140'].worked_hours}h"
@@ -1155,10 +1165,13 @@ def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_delive
         f"Pracownik UZ 80h przekroczył limit: {response.hours_summary['uz_80'].worked_hours}h"
     )
 
-    # 2. Weryfikacja 100% obsady RANEK i ZAMKNIECIE bez dublowania obsady (dokładnie 1 osoba)
+    # 2. Weryfikacja 100% obsady RANEK i ZAMKNIECIE oraz podwójnej obsady ZAMKNIECIE w dni promocji
     for d_str, day_map in response.daily_schedule.items():
         assert len(day_map["RANEK"]) == 1, f"Dzień {d_str}: nieprawidłowa obsada RANEK ({day_map['RANEK']})"
-        assert len(day_map["ZAMKNIECIE"]) == 1, f"Dzień {d_str}: nieprawidłowa obsada ZAMKNIECIE ({day_map['ZAMKNIECIE']})"
+        expected_close = 2 if d_str in promo_days else 1
+        assert len(day_map["ZAMKNIECIE"]) == expected_close, (
+            f"Dzień {d_str}: oczekiwano {expected_close} os. na ZAMKNIECIE, otrzymano {day_map['ZAMKNIECIE']}"
+        )
         assert len(day_map["SRODEK"]) <= 1, f"Dzień {d_str}: zduplikowana obsada SRODEK ({day_map['SRODEK']})"
 
 

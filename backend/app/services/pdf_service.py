@@ -719,9 +719,12 @@ def generate_schedule_pdf(
                         for shift_name, shift_data in day_sched.items():
                             if not isinstance(shift_data, dict): continue
                             emps_in_shift = shift_data.get('employees', [])
-                            if any(matches_employee(e, emp_id) for e in emps_in_shift):
-                                s_time = parse_time(shift_data.get('start_time'))
-                                e_time = parse_time(shift_data.get('end_time'))
+                            matched_emp = next((e for e in emps_in_shift if matches_employee(e, emp_id)), None)
+                            if matched_emp is not None:
+                                emp_s_raw = (matched_emp.get('start_time') if isinstance(matched_emp, dict) else None) or shift_data.get('start_time')
+                                emp_e_raw = (matched_emp.get('end_time') if isinstance(matched_emp, dict) else None) or shift_data.get('end_time')
+                                s_time = parse_time(emp_s_raw)
+                                e_time = parse_time(emp_e_raw)
 
                                 if s_time and e_time:
                                     cell_text = f"{s_time.strftime('%H:%M')}\n{e_time.strftime('%H:%M')}"
@@ -804,13 +807,15 @@ def generate_monthly_schedule_pdf(
             
         for s_name, s_data in day_sched.items():
             if not isinstance(s_data, dict): continue
-            s_time = parse_time(s_data.get('start_time'))
-            e_time = parse_time(s_data.get('end_time'))
-            h = calculate_hours(s_time, e_time) if s_time and e_time else 0.0
+            grp_s_time = parse_time(s_data.get('start_time'))
+            grp_e_time = parse_time(s_data.get('end_time'))
 
             for emp in s_data.get('employees', []):
-                emp_id = str(emp.get('id') or emp.get('_id') or '')
+                emp_id = str(emp.get('id') or emp.get('_id') or '') if isinstance(emp, dict) else str(emp)
                 if emp_id:
+                    s_time = parse_time(emp.get('start_time')) if isinstance(emp, dict) and emp.get('start_time') else grp_s_time
+                    e_time = parse_time(emp.get('end_time')) if isinstance(emp, dict) and emp.get('end_time') else grp_e_time
+                    h = calculate_hours(s_time, e_time) if s_time and e_time else 0.0
                     report_data.append({
                         "user_id": emp_id,
                         "date": d_obj,

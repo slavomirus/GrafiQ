@@ -248,6 +248,7 @@ class ScheduleOptimizerEngine:
             deliveries = self._get_deliveries_for_day(d) if open_day else []
             d_iso = d.isoformat()
             day_custom_hours = (self.request.daily_shift_hours or {}).get(d_iso, {})
+            day_custom_staff = (self.request.daily_min_staff or {}).get(d_iso, {})
 
             for s_type in self.ALL_SHIFTS:
                 cfg = self.shift_configs[s_type]
@@ -273,6 +274,9 @@ class ScheduleOptimizerEngine:
                 base_min = cfg.min_staff
                 if cfg.min_staff_by_weekday and d.weekday() in cfg.min_staff_by_weekday:
                     base_min = cfg.min_staff_by_weekday[d.weekday()]
+                custom_staff_val = day_custom_staff.get(s_type.value) if s_type.value in day_custom_staff else day_custom_staff.get(s_type)
+                if custom_staff_val is not None:
+                    base_min = max(base_min, int(custom_staff_val))
 
                 is_delivery = False
                 if s_type == SolverShiftType.SRODEK and deliveries:
@@ -346,15 +350,9 @@ class ScheduleOptimizerEngine:
 
                 target_min = int(round(target_h * 60))
                 self.emp_target_minutes[emp.id] = target_min
-                # Tolerancja dla UoP wyłącznie gdy układ długości zmian nie dzieli się bez reszty:
-                # w pełnym miesiącu (>= 25 dni) górna tolerancja to maksymalnie połowa pojedynczej zmiany (~4.25h)
-                uop_upper_tol = (
-                    (self.max_single_shift_minutes // 2)
-                    if len(self.days) >= 25
-                    else self.max_single_shift_minutes
-                )
+                # Tolerancja 1 zmiany dla UoP (Próg 1 pozwala na dociągnięcie etatu do +1 zmiany, np. 160h -> 167h)
                 self.emp_min_minutes[emp.id] = max(0, target_min - self.max_single_shift_minutes)
-                self.emp_max_minutes[emp.id] = target_min + uop_upper_tol
+                self.emp_max_minutes[emp.id] = target_min + self.max_single_shift_minutes
             else:
                 # Umowa Zlecenie (UZ)
                 self.emp_leave_minutes[emp.id] = 0
@@ -580,6 +578,7 @@ class ScheduleOptimizerEngine:
         # 2. Twarde ograniczenie 3 & 4: Minimalna obsada zmian, uprawnienia KASA oraz dostawy (SRODEK)
         delivery_slack_vars: Dict[int, cp_model.IntVar] = {}
         critical_slack_vars: Dict[Tuple[int, SolverShiftType], cp_model.IntVar] = {}
+        promo_extra_slack_vars: Dict[Tuple[int, SolverShiftType], cp_model.IntVar] = {}
         kasa_slack_vars: Dict[Tuple[int, SolverShiftType], cp_model.IntVar] = {}
         overstaff_vars: List[cp_model.IntVar] = []
 
@@ -612,7 +611,8 @@ class ScheduleOptimizerEngine:
                 ]
 
                 if not allow_multi_staff_overflow:
-                    # Twarda blokada dublowania obsady ponad wymagane min_staff (lub 1 na opcjonalnym SRODKU)
+                    # Twarda blokada dublowania obsady ponad wymagane spec.min_staff
+                    # (w dni promocji spec.min_staff wynosi 2..5, więc pozwala na 2..5 osób na ZAMKNIECIE!)
                     model.Add(sum(all_assigned) <= max(1, spec.min_staff))
 
                 if s_type in (SolverShiftType.RANEK, SolverShiftType.ZAMKNIECIE):
@@ -622,11 +622,18 @@ class ScheduleOptimizerEngine:
                         if spec.requires_kasa:
                             model.Add(sum(kasa_assigned) >= 1)
                     else:
-                        # Krok 3: Najwyższy priorytet w systemie (-2_000_000 pkt za brak obsady RANEK/ZAMKNIECIE),
-                        # ale ze zmienną slack, aby 1 problematyczny dzień nie unieważniał całego miesiąca
-                        c_slack = model.NewIntVar(0, spec.min_staff, f"crit_slack_d{d_idx}_{s_type.value}")
+                        # Krok 3: 1. osoba na RANEK/ZAMKNIECIE ma absolutny priorytet (-2_000_000 pkt),
+                        # a dodatkowe osoby (np. 2. osoba na ZAMKNIECIE w dzień zmiany promocji) mają
+                        # wysoki priorytet promocyjny (-3_500 pkt)
+                        c_slack = model.NewIntVar(0, 1, f"crit_slack_d{d_idx}_{s_type.value}")
                         critical_slack_vars[(d_idx, s_type)] = c_slack
-                        model.Add(sum(all_assigned) + c_slack >= spec.min_staff)
+                        model.Add(sum(all_assigned) + c_slack >= 1)
+                        if spec.min_staff > 1:
+                            p_slack = model.NewIntVar(
+                                0, spec.min_staff - 1, f"promo_slack_d{d_idx}_{s_type.value}"
+                            )
+                            promo_extra_slack_vars[(d_idx, s_type)] = p_slack
+                            model.Add(sum(all_assigned) + c_slack + p_slack >= spec.min_staff)
                         if spec.requires_kasa:
                             k_slack = model.NewIntVar(0, 1, f"kasa_slack_d{d_idx}_{s_type.value}")
                             kasa_slack_vars[(d_idx, s_type)] = k_slack
@@ -809,26 +816,74 @@ class ScheduleOptimizerEngine:
         if relax_constraints:
             for (d_idx, s_type), c_slack in critical_slack_vars.items():
                 objective_terms.append(c_slack * (-2_000_000 * SCALE))
+            for (d_idx, s_type), p_slack in promo_extra_slack_vars.items():
+                # 2. i kolejna osoba na zmianie promocji (np. 14:30-23:00 x 2) ma wysoki priorytet (-3_500 * SCALE)
+                objective_terms.append(p_slack * (-3_500 * SCALE))
             for (d_idx, s_type), k_slack in kasa_slack_vars.items():
                 objective_terms.append(k_slack * (-1_000_000 * SCALE))
             for d_idx, slack_v in delivery_slack_vars.items():
                 is_deliv = self.day_shifts[(d_idx, SolverShiftType.SRODEK)].is_delivery_shift
-                deliv_penalty = 800 if is_deliv else 300
+                deliv_penalty = 1_100 if is_deliv else 300
                 objective_terms.append(slack_v * (-deliv_penalty * SCALE))
             for e_idx in range(len(employees)):
-                objective_terms.append(hours_under_slack_vars[e_idx] * (-300))
+                objective_terms.append(hours_under_slack_vars[e_idx] * (-500))
                 objective_terms.append(hours_over_slack_vars[e_idx] * (-2000))
 
-        # 1. Idealne trafienie w target_hours z silną ochroną przed przekraczaniem wymiaru (nadgodzinami):
-        #    - Niedobór poniżej target_hours: -150 za minutę (-150 * SCALE za godzinę = ~1275 * SCALE za zmianę 8.5h)
-        #    - Nadmiar powyżej target_hours: -600 za minutę (-600 * SCALE za godzinę = ~5100 * SCALE za zmianę 8.5h)
-        for e_idx in range(len(employees)):
-            objective_terms.append(under_target_vars[e_idx] * (-150))
-            objective_terms.append(over_target_vars[e_idx] * (-600))
+        # 1. PROGOWY SYSTEM KAR GODZINOWYCH (Progressive Piecewise-Linear Thresholds):
+        #    Dla UoP (etat): lepiej wyrobić pełny etat z lekkim plusem (np. 160h..167h / 160h) niż spaść poniżej etatu (153h/160h czy 159h/160h),
+        #    ale przekroczenie powyżej +1 zmiany (+8.5h) wpada w bardzo strome progi blokujące nadgodziny rzędu 180h.
+        #    Dla UZ (zlecenie): progi chronią przed przekraczaniem limitu zlecenia i równomiernie rozkładają obciążenie.
+        for e_idx, emp in enumerate(employees):
+            u_var = under_target_vars[e_idx]
+            o_var = over_target_vars[e_idx]
 
-        # 1b. Waga 500: Ręcznie zgłoszone dyspozycje na konkretną zmianę w danym dniu (requested_shifts)
+            if emp.contract_type == SolverContractType.UOP:
+                # --- UoP: NIEDOBÓR PONIŻEJ ETATU (silnie karany, by zawsze dociągać >= 100% etatu) ---
+                # Próg 1 (0..2h poniżej etatu): -900 / min
+                objective_terms.append(u_var * (-900))
+                # Próg 2 (> 2h poniżej etatu): dodatkowe -1100 / min (łącznie -2000 / min)
+                u_t2 = model.NewIntVar(0, max_month_minutes, f"uop_under_t2_e{e_idx}")
+                model.Add(u_t2 >= u_var - 120)
+                objective_terms.append(u_t2 * (-1100))
+                # Próg 3 (> 8.5h poniżej etatu): dodatkowe -2500 / min (łącznie -4500 / min)
+                u_t3 = model.NewIntVar(0, max_month_minutes, f"uop_under_t3_e{e_idx}")
+                model.Add(u_t3 >= u_var - 510)
+                objective_terms.append(u_t3 * (-2500))
+
+                # --- UoP: NADWYŻKA PONAD ETAT (łagodny Próg 1 do +8.5h, np. 160h->167h, stromy powyżej +8.5h) ---
+                # Próg 1 (0..+8.5h ponad etat, np. 160h..168.5h): tylko -80 / min
+                objective_terms.append(o_var * (-80))
+                # Próg 2 (> +8.5h ponad etat): dodatkowe -1400 / min (łącznie z over_slack -3480 / min)
+                o_t2 = model.NewIntVar(0, max_month_minutes, f"uop_over_t2_e{e_idx}")
+                model.Add(o_t2 >= o_var - 510)
+                objective_terms.append(o_t2 * (-1400))
+                # Próg 3 (> +14h ponad etat): dodatkowe -3500 / min (całkowita blokada 180h+)
+                o_t3 = model.NewIntVar(0, max_month_minutes, f"uop_over_t3_e{e_idx}")
+                model.Add(o_t3 >= o_var - 840)
+                objective_terms.append(o_t3 * (-3500))
+            else:
+                # --- UZ: NIEDOBÓR PONIŻEJ CELU ---
+                objective_terms.append(u_var * (-140))
+                uz_u_t2 = model.NewIntVar(0, max_month_minutes, f"uz_under_t2_e{e_idx}")
+                model.Add(uz_u_t2 >= u_var - 510)
+                objective_terms.append(uz_u_t2 * (-360))
+
+                # --- UZ: PRZEKROCZENIE POWYŻEJ CELU / LIMITU ---
+                # Próg 1 (0..+6h ponad cel): -300 / min
+                objective_terms.append(o_var * (-300))
+                # Próg 2 (> +6h ponad cel): dodatkowe -1200 / min
+                uz_o_t2 = model.NewIntVar(0, max_month_minutes, f"uz_over_t2_e{e_idx}")
+                model.Add(uz_o_t2 >= o_var - 360)
+                objective_terms.append(uz_o_t2 * (-1200))
+                # Próg 3 (> +12h ponad cel): dodatkowe -4000 / min (całkowita blokada 147h/80h czy 220h)
+                uz_o_t3 = model.NewIntVar(0, max_month_minutes, f"uz_over_t3_e{e_idx}")
+                model.Add(uz_o_t3 >= o_var - 720)
+                objective_terms.append(uz_o_t3 * (-4000))
+
+        # 1b. Waga 500 + Progi stopniowej kary za odchylenie od zgłoszonej dyspozycji (requested_shifts)
         for e_idx, emp in enumerate(employees):
             if emp.requested_shifts:
+                disp_viol_terms: List[cp_model.IntVar] = []
                 for d_idx, d in enumerate(self.days):
                     req_s = emp.requested_shifts.get(d.isoformat())
                     if req_s is not None:
@@ -837,10 +892,22 @@ class ScheduleOptimizerEngine:
                                 objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (500 * SCALE))
                             else:
                                 objective_terms.append(shift_vars[(e_idx, d_idx, s_type)] * (-500 * SCALE))
+                                disp_viol_terms.append(shift_vars[(e_idx, d_idx, s_type)])
 
-        # 2. Silne dopasowanie do stałych preferencji zmianowych pracowników (Moje Preferencje):
-        #    Premia +300 pkt za zmianę zgodną z preferencją ORAZ silna kara -400 pkt za zmianę przeciwstawną
-        #    (np. zakaz wstawiania RANEK osobie z preferencją ZAMKNIECIE i odwrotnie, o ile jest ktokolwiek inny!)
+                if disp_viol_terms:
+                    disp_v_cnt = model.NewIntVar(0, num_days, f"disp_viol_cnt_e{e_idx}")
+                    model.Add(disp_v_cnt == sum(disp_viol_terms))
+                    # Próg 1 (> 1 odchylenie od dyspozycji u tego samego pracownika): -400 * SCALE za każde kolejne
+                    dv_t1 = model.NewIntVar(0, num_days, f"disp_viol_t1_e{e_idx}")
+                    model.Add(dv_t1 >= disp_v_cnt - 1)
+                    objective_terms.append(dv_t1 * (-400 * SCALE))
+                    # Próg 2 (> 3 odchylenia od dyspozycji): dodatkowe -900 * SCALE za każde kolejne
+                    dv_t2 = model.NewIntVar(0, num_days, f"disp_viol_t2_e{e_idx}")
+                    model.Add(dv_t2 >= disp_v_cnt - 3)
+                    objective_terms.append(dv_t2 * (-900 * SCALE))
+
+        # 2. Silne dopasowanie do stałych preferencji zmianowych pracowników (Moje Preferencje)
+        #    z progresywnymi progami kary za wielokrotne przydzielenie zmiany przeciwnej u tej samej osoby!
         pref_map = {
             ShiftPreference.PREFER_RANEK: SolverShiftType.RANEK,
             ShiftPreference.PREFER_SRODEK: SolverShiftType.SRODEK,
@@ -856,6 +923,9 @@ class ScheduleOptimizerEngine:
             if not emp_pref_set or len(emp_pref_set) >= 3:
                 continue
 
+            opp_viol_terms: List[cp_model.IntVar] = []
+            any_pref_viol_terms: List[cp_model.IntVar] = []
+
             for d_idx, d in enumerate(self.days):
                 # Jeśli w tym dniu pracownik podał jednorazową dyspozycję na inną zmianę, priorytet ma punkt 1b
                 if emp.requested_shifts and d.isoformat() in emp.requested_shifts:
@@ -867,7 +937,6 @@ class ScheduleOptimizerEngine:
                             shift_vars[(e_idx, d_idx, s_type)] * (300 * SCALE)
                         )
                     else:
-                        # Sprawdź czy to zmiana skrajnie przeciwstawna (RANEK przy preferencji ZAMKNIECIE lub odwrotnie)
                         is_opposite_extreme = (
                             (s_type == SolverShiftType.RANEK and SolverShiftType.ZAMKNIECIE in emp_pref_set)
                             or (s_type == SolverShiftType.ZAMKNIECIE and SolverShiftType.RANEK in emp_pref_set)
@@ -876,6 +945,23 @@ class ScheduleOptimizerEngine:
                         objective_terms.append(
                             shift_vars[(e_idx, d_idx, s_type)] * (penalty_pts * SCALE)
                         )
+                        any_pref_viol_terms.append(shift_vars[(e_idx, d_idx, s_type)])
+                        if is_opposite_extreme:
+                            opp_viol_terms.append(shift_vars[(e_idx, d_idx, s_type)])
+
+            # Progi za skumulowane zmiany przeciwne (np. RANEK u osoby z preferencją ZAMKNIECIE)
+            if opp_viol_terms:
+                opp_cnt = model.NewIntVar(0, num_days, f"opp_pref_cnt_e{e_idx}")
+                model.Add(opp_cnt == sum(opp_viol_terms))
+                opp_t1 = model.NewIntVar(0, num_days, f"opp_pref_t1_e{e_idx}")
+                model.Add(opp_t1 >= opp_cnt - 1)
+                objective_terms.append(opp_t1 * (-350 * SCALE))
+                opp_t2 = model.NewIntVar(0, num_days, f"opp_pref_t2_e{e_idx}")
+                model.Add(opp_t2 >= opp_cnt - 3)
+                objective_terms.append(opp_t2 * (-700 * SCALE))
+                opp_t3 = model.NewIntVar(0, num_days, f"opp_pref_t3_e{e_idx}")
+                model.Add(opp_t3 >= opp_cnt - 5)
+                objective_terms.append(opp_t3 * (-1500 * SCALE))
 
         # 3. Waga 30: Sprawiedliwy podział weekendów (Soboty i Niedziele handlowe)
         weekend_day_indices = [

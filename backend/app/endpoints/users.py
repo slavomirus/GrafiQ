@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from ..database import get_db
 from .. import models, schemas, crud
-from ..dependencies import get_current_active_user, get_current_admin_user
+from ..dependencies import get_current_user, get_current_active_user, get_current_admin_user
 from ..services.audit_service import log_audit_event, extract_client_ip
 from ..email_service import send_new_employee_credentials_email
 from ..services.schedule_replacement_service import find_best_solution_for_shift

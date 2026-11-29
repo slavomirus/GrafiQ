@@ -4,6 +4,7 @@ Testy obciążeniowe (Stress Tests) oraz skrajne przypadki brzegowe dla silnika
 optymalizacyjnego Google OR-Tools CP-SAT (ScheduleOptimizerEngine).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 import sys
@@ -342,4 +343,139 @@ def test_stress_overnight_closing_and_closed_holidays_11h_rest():
     for a in res.assignments:
         if a.shift_type == SolverShiftType.ZAMKNIECIE and a.date.weekday() != 6:
             assert a.duration_hours == 8.5, f"Zmiana nocna 16:00-00:30 powinna trwać 8.5h, a nie {a.duration_hours}h"
+
+
+def _build_store_request(store_idx: int, num_stores: int, emps_per_store: int = 6, max_time: float = 4.0):
+    """Buduje niezależny wniosek grafiku dla i-tego sklepu jednego franczyzobiorcy z konfliktami i rotacją ajenta."""
+    shifts = [
+        ShiftConfig(shift_type=SolverShiftType.RANEK, start_time="06:00", end_time="14:30", min_staff=1),
+        ShiftConfig(shift_type=SolverShiftType.SRODEK, start_time="12:00", end_time="20:00", min_staff=0),
+        ShiftConfig(shift_type=SolverShiftType.ZAMKNIECIE, start_time="14:30", end_time="23:00", min_staff=1),
+    ]
+    deliveries = [
+        DeliverySlot(day_of_week=(store_idx + d) % 7, delivery_time="ranek", required_middle_staff=1)
+        for d in (0, 2, 4)
+    ]
+    daily_min_staff = {"2027-01-05": {"ZAMKNIECIE": 2}, "2027-01-19": {"ZAMKNIECIE": 2}}
+
+    employees = []
+    # 1. Franczyzobiorca dzielący swój czas między num_stores sklepów (unikalne dni per sklep, brak kolizji między sklepami)
+    franchisee_unav = [
+        UnavailabilitySlot(date=date(2027, 1, day_num))
+        for day_num in range(1, 32)
+        if (day_num - 1) % num_stores != store_idx
+    ]
+    employees.append(
+        EmployeeInput(
+            id=f"franchisee_s{store_idx}",
+            first_name="Jan",
+            last_name=f"Ajent_S{store_idx}",
+            contract_type=SolverContractType.UZ,
+            min_hours=0.0,
+            max_hours=max(17.0, round(150.0 / num_stores, 1)),
+            target_hours=max(17.0, round(130.0 / num_stores, 1)),
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            unavailability=franchisee_unav,
+        )
+    )
+
+    # 2. Załoga sklepu (UoP + UZ, role KASA/SKLEP/KASA_I_SKLEP, urlopy, blokady i preferencje)
+    for e_i in range(emps_per_store):
+        is_uop = e_i < (emps_per_store // 2 + 1)
+        role = (
+            RolePermission.SKLEP
+            if e_i == emps_per_store - 1
+            else (RolePermission.KASA if e_i == 0 else RolePermission.KASA_I_SKLEP)
+        )
+        pref = (
+            ShiftPreference.PREFER_RANEK
+            if e_i == 0
+            else ShiftPreference.PREFER_ZAMKNIECIE
+            if e_i == 1
+            else ShiftPreference.NO_PREFERENCE
+        )
+        leaves = [date(2027, 1, 10 + e_i), date(2027, 1, 11 + e_i)] if e_i % 3 == 0 else []
+        unav = [
+            UnavailabilitySlot(date=date(2027, 1, 3 + ((store_idx + e_i) % 20)), start_time="06:00", end_time="14:30"),
+            UnavailabilitySlot(date=date(2027, 1, 15 + ((store_idx + e_i) % 10))),
+        ]
+        employees.append(
+            EmployeeInput(
+                id=f"s{store_idx}_emp_{e_i}",
+                first_name=f"S{store_idx}_P{e_i}",
+                last_name="Sklepowy",
+                contract_type=SolverContractType.UOP if is_uop else SolverContractType.UZ,
+                fte=1.0 if is_uop else None,
+                target_hours=152.0 if is_uop else float(80 + (e_i % 3) * 20),
+                min_hours=0.0 if not is_uop else None,
+                max_hours=(152.0 * 1.25) if is_uop else float(80 + (e_i % 3) * 20) * 1.5,
+                role_permissions=role,
+                leaves=leaves,
+                unavailability=unav,
+                preferences=pref,
+            )
+        )
+
+    req = ScheduleGenerationRequest(
+        period="2027-01",
+        shifts=shifts,
+        deliveries=deliveries,
+        daily_min_staff=daily_min_staff,
+        employees=employees,
+        nominal_monthly_hours=152.0,
+        strict_audit=False,
+        max_solve_time_seconds=max_time,
+    )
+    return req, employees
+
+
+@pytest.mark.parametrize("num_stores", [2, 3, 4, 5])
+def test_stress_single_franchisee_multi_store_2_to_5_stores(num_stores: int):
+    """
+    Test multi-store dla jednego franczyzobiorcy zarządzającego 2, 3, 4 oraz 5 sklepami jednocześnie:
+    - Równoległe generowanie grafików dla wszystkich sklepów (ThreadPoolExecutor),
+    - Brak wycieków pracowników pomiędzy sklepami,
+    - 100% obsady RANEK i ZAMKNIECIE oraz spełnienie wszystkich twardych niezmienników KP w każdym sklepie.
+    """
+    store_inputs = [_build_store_request(s_idx, num_stores, emps_per_store=6, max_time=4.0) for s_idx in range(num_stores)]
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=num_stores) as pool:
+        results = list(pool.map(lambda item: ScheduleOptimizerEngine(item[0]).generate(), store_inputs))
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 20.0, f"Równoległe generowanie {num_stores} sklepów trwało zbyt długo: {elapsed:.2f}s"
+
+    for s_idx, ((_, emps), res) in enumerate(zip(store_inputs, results)):
+        assert res.is_feasible is True, f"Sklep {s_idx} (z {num_stores}) zwrócił INFEASIBLE!"
+        emp_map = {e.id: e for e in emps}
+        _assert_universal_invariants(res, emp_map)
+
+        # Weryfikacja izolacji sklepów (brak wycieku ID z innego sklepu)
+        for a in res.assignments:
+            assert a.employee_id in emp_map, f"Wyciek pracownika {a.employee_id} do sklepu {s_idx}!"
+
+        for d_str, d_map in res.daily_schedule.items():
+            assert len(d_map["RANEK"]) >= 1, f"Sklep {s_idx}, dzień {d_str}: brak RANEK"
+            assert len(d_map["ZAMKNIECIE"]) >= 1, f"Sklep {s_idx}, dzień {d_str}: brak ZAMKNIECIE"
+
+
+def test_stress_5_stores_heavy_concurrent_load_50_employees_total():
+    """
+    Ciężki test obciążeniowy: 5 sklepów jednego franczyzobiorcy po 10 pracowników każdy
+    (łącznie 50 pracowników + 5 slotów ajenta, 155 dni-sklepów, dostawy i dni promocyjne)
+    generowanych równolegle w jednym momencie.
+    """
+    store_inputs = [_build_store_request(s_idx, 5, emps_per_store=10, max_time=5.0) for s_idx in range(5)]
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(lambda item: ScheduleOptimizerEngine(item[0]).generate(), store_inputs))
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 25.0, f"Obciążeniowe generowanie 5×10 pracowników trwało zbyt długo: {elapsed:.2f}s"
+    for s_idx, ((_, emps), res) in enumerate(zip(store_inputs, results)):
+        assert res.is_feasible is True, f"Sklep {s_idx} nie wygenerował grafiku pod obciążeniem!"
+        _assert_universal_invariants(res, {e.id: e for e in emps})
+
 

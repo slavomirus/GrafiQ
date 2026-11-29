@@ -596,9 +596,9 @@ class ScheduleGenerator:
             return emp.target_hours * 1.1
         uz_pct_raw = self.store_settings.get("uz_overtime_percent")
         if uz_pct_raw is None:
-            uz_pct = 50.0 if self.store_settings.get("allow_overtime", True) else 0.0
+            uz_pct = 0.0
         else:
-            uz_pct = float(uz_pct_raw)
+            uz_pct = float(uz_pct_raw) if self.store_settings.get("allow_overtime", False) else 0.0
         return emp.target_hours * (1.0 + uz_pct / 100.0)
 
     def _assign(self, emp: Employee, shift: ShiftDemand):
@@ -1105,7 +1105,7 @@ class ScheduleGenerator:
                         fte=emp.fte_or_target if emp.is_uop else None,
                         target_hours=emp.target_hours,
                         min_hours=0.0 if not emp.is_uop else None,
-                        max_hours=self._get_max_hours(emp) if not emp.is_uop else None,
+                        max_hours=emp.target_hours if not emp.is_uop else None,
                         role_permissions=emp.store_roles or "KASA_I_SKLEP",
                         leaves=emp_leaves,
                         unavailability=emp_unav,

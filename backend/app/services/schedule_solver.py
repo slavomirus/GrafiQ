@@ -346,9 +346,15 @@ class ScheduleOptimizerEngine:
 
                 target_min = int(round(target_h * 60))
                 self.emp_target_minutes[emp.id] = target_min
-                # Tolerancja 1 zmiany dla UoP wyłącznie gdy układ długości zmian nie dzieli się bez reszty
+                # Tolerancja dla UoP wyłącznie gdy układ długości zmian nie dzieli się bez reszty:
+                # w pełnym miesiącu (>= 25 dni) górna tolerancja to maksymalnie połowa pojedynczej zmiany (~4.25h)
+                uop_upper_tol = (
+                    (self.max_single_shift_minutes // 2)
+                    if len(self.days) >= 25
+                    else self.max_single_shift_minutes
+                )
                 self.emp_min_minutes[emp.id] = max(0, target_min - self.max_single_shift_minutes)
-                self.emp_max_minutes[emp.id] = target_min + self.max_single_shift_minutes
+                self.emp_max_minutes[emp.id] = target_min + uop_upper_tol
             else:
                 # Umowa Zlecenie (UZ)
                 self.emp_leave_minutes[emp.id] = 0
@@ -540,7 +546,9 @@ class ScheduleOptimizerEngine:
     # ========================================================================
     # KROK 2 & KROK 3: BUDOWA I ROZWIĄZANIE MODELU CP-SAT
     # ========================================================================
-    def _solve_cp_sat(self, relax_constraints: bool = False) -> GeneratedScheduleResponse:
+    def _solve_cp_sat(
+        self, relax_constraints: bool = False, allow_overtime_slack: bool = True
+    ) -> GeneratedScheduleResponse:
         t0 = time_module.perf_counter()
         model = cp_model.CpModel()
 
@@ -575,6 +583,16 @@ class ScheduleOptimizerEngine:
         kasa_slack_vars: Dict[Tuple[int, SolverShiftType], cp_model.IntVar] = {}
         overstaff_vars: List[cp_model.IntVar] = []
 
+        # Sprawdź, czy suma minimalnych wymaganych godzin pracowników przekracza pojemność pojedynczej obsady
+        total_min_emp_minutes = sum(self.emp_min_minutes[e.id] for e in employees)
+        total_single_cap_minutes = sum(
+            max(1, self.day_shifts[(d_idx, s_type)].min_staff) * self.day_shifts[(d_idx, s_type)].duration_min
+            for d_idx, d in enumerate(self.days)
+            if self.is_day_open(d)
+            for s_type in self.ALL_SHIFTS
+        )
+        allow_multi_staff_overflow = total_min_emp_minutes > total_single_cap_minutes
+
         for d_idx, d in enumerate(self.days):
             if not self.is_day_open(d):
                 continue
@@ -593,6 +611,10 @@ class ScheduleOptimizerEngine:
                     if self.has_sklep_permission(emp)
                 ]
 
+                if not allow_multi_staff_overflow:
+                    # Twarda blokada dublowania obsady ponad wymagane min_staff (lub 1 na opcjonalnym SRODKU)
+                    model.Add(sum(all_assigned) <= max(1, spec.min_staff))
+
                 if s_type in (SolverShiftType.RANEK, SolverShiftType.ZAMKNIECIE):
                     if not relax_constraints:
                         # Krok 2: Twardy wymóg obsady otwarcia i zamknięcia + min. 1 KASA
@@ -600,7 +622,7 @@ class ScheduleOptimizerEngine:
                         if spec.requires_kasa:
                             model.Add(sum(kasa_assigned) >= 1)
                     else:
-                        # Krok 3: Najwyższy priorytet w systemie (-1_000_000 pkt za brak obsady RANEK/ZAMKNIECIE),
+                        # Krok 3: Najwyższy priorytet w systemie (-2_000_000 pkt za brak obsady RANEK/ZAMKNIECIE),
                         # ale ze zmienną slack, aby 1 problematyczny dzień nie unieważniał całego miesiąca
                         c_slack = model.NewIntVar(0, spec.min_staff, f"crit_slack_d{d_idx}_{s_type.value}")
                         critical_slack_vars[(d_idx, s_type)] = c_slack
@@ -610,10 +632,10 @@ class ScheduleOptimizerEngine:
                             kasa_slack_vars[(d_idx, s_type)] = k_slack
                             model.Add(sum(kasa_assigned) + k_slack >= 1)
 
-                    # Zmienna pomocnicza na ewentualną nadobsadę (tylko gdy potrzebna do wyrobienia etatu UoP)
-                    over_v = model.NewIntVar(0, len(employees), f"over_d{d_idx}_{s_type.value}")
-                    model.Add(sum(all_assigned) - spec.min_staff <= over_v)
-                    overstaff_vars.append(over_v)
+                    if allow_multi_staff_overflow:
+                        over_v = model.NewIntVar(0, len(employees), f"over_d{d_idx}_{s_type.value}")
+                        model.Add(sum(all_assigned) - spec.min_staff <= over_v)
+                        overstaff_vars.append(over_v)
 
                 elif s_type == SolverShiftType.SRODEK:
                     if spec.min_staff > 0:
@@ -627,11 +649,12 @@ class ScheduleOptimizerEngine:
                             delivery_slack_vars[d_idx] = slack_v
                             model.Add(sum(all_assigned) + slack_v >= spec.min_staff)
 
-                        over_v = model.NewIntVar(0, len(employees), f"over_d{d_idx}_SRODEK")
-                        model.Add(sum(all_assigned) - spec.min_staff <= over_v)
-                        overstaff_vars.append(over_v)
+                        if allow_multi_staff_overflow:
+                            over_v = model.NewIntVar(0, len(employees), f"over_d{d_idx}_SRODEK")
+                            model.Add(sum(all_assigned) - spec.min_staff <= over_v)
+                            overstaff_vars.append(over_v)
                     else:
-                        # Dzień bez dostawy i min_staff == 0: zmiana SRODEK opcjonalna (lekka kara za otwieranie bez potrzeby)
+                        # Dzień bez dostawy i min_staff == 0: zmiana SRODEK opcjonalna (otwierana tylko by wyrobić target_hours)
                         over_v = model.NewIntVar(0, len(employees), f"over_d{d_idx}_SRODEK_non_deliv")
                         model.Add(sum(all_assigned) == over_v)
                         overstaff_vars.append(over_v)
@@ -729,7 +752,8 @@ class ScheduleOptimizerEngine:
 
         # 4. Twarde ograniczenie 6: Bilans godzin miesięcznych (UoP oraz UZ) + Funkcja Celu Waga 100
         actual_minutes_vars: Dict[int, cp_model.IntVar] = {}
-        abs_target_diff_vars: Dict[int, cp_model.IntVar] = {}
+        under_target_vars: Dict[int, cp_model.IntVar] = {}
+        over_target_vars: Dict[int, cp_model.IntVar] = {}
         hours_under_slack_vars: Dict[int, cp_model.IntVar] = {}
         hours_over_slack_vars: Dict[int, cp_model.IntVar] = {}
 
@@ -755,18 +779,19 @@ class ScheduleOptimizerEngine:
                 model.Add(act_var <= max_min)
             else:
                 under_s = model.NewIntVar(0, max_month_minutes, f"under_slack_e{e_idx}")
-                over_s = model.NewIntVar(0, max_month_minutes, f"over_slack_e{e_idx}")
+                over_cap = max_month_minutes if allow_overtime_slack else 0
+                over_s = model.NewIntVar(0, over_cap, f"over_slack_e{e_idx}")
                 hours_under_slack_vars[e_idx] = under_s
                 hours_over_slack_vars[e_idx] = over_s
                 model.Add(act_var + under_s >= min_min)
                 model.Add(act_var - over_s <= max_min)
 
-            # Wartość bezwzględna odchylenia od target_minutes: |actual_minutes - target_minutes|
-            diff_signed = model.NewIntVar(-max_month_minutes, max_month_minutes, f"diff_signed_e{e_idx}")
-            model.Add(diff_signed == act_var - target_min)
-            abs_diff = model.NewIntVar(0, max_month_minutes, f"abs_diff_e{e_idx}")
-            model.AddAbsEquality(abs_diff, diff_signed)
-            abs_target_diff_vars[e_idx] = abs_diff
+            # Asymetryczny rozkład odchylenia od target_minutes: act_var - target_min == over_target - under_target
+            under_t = model.NewIntVar(0, max_month_minutes, f"under_target_e{e_idx}")
+            over_t = model.NewIntVar(0, max_month_minutes, f"over_target_e{e_idx}")
+            model.Add(act_var - target_min == over_t - under_t)
+            under_target_vars[e_idx] = under_t
+            over_target_vars[e_idx] = over_t
 
         # ====================================================================
         # FUNKCJA CELU (SOFT CONSTRAINTS)
@@ -775,31 +800,31 @@ class ScheduleOptimizerEngine:
         objective_terms.extend(kp_soft_penalty_terms)
 
         # 0. Kary za zmienne slack w trybie relaksacji (Krok 3) z rygorystyczną hierarchią ważności:
-        #    1) Obsada kluczowych zmian RANEK i ZAMKNIECIE: -1_000_000 pkt (nigdy nie pomijaj otwarcia/zamknięcia!)
-        #    2) Uprawnienia KASA na RANEK/ZAMKNIECIE: -500_000 pkt
-        #    3) Obsada zmiany SRODEK w dzień dostawy: -50_000 pkt (niższy priorytet niż RANEK i ZAMKNIECIE!)
-        #    4) Obsada zwykłej zmiany SRODEK bez dostawy: -5_000 pkt
-        #    5) Przekroczenie / niedobór godzin kontraktowych: -200 pkt za minutę (-12_000 pkt za godzinę)
+        #    1) Obsada kluczowych zmian RANEK i ZAMKNIECIE: -2_000_000 * SCALE (nigdy nie pomijaj otwarcia/zamknięcia!)
+        #    2) Uprawnienia KASA na RANEK/ZAMKNIECIE: -1_000_000 * SCALE
+        #    3) Przekroczenie limitu godzin kontraktowych (over_s + over_target): ~22_100 * SCALE za zmianę 8.5h —
+        #       znacznie MNIEJ niż -2_000_000 * SCALE za RANEK/ZAMKNIECIE (więc RANEK/ZAMKNIECIE zawsze zostaną obsadzone),
+        #       ale znacznie WIĘCEJ niż -800 * SCALE za zmianę SRODEK (więc SRODEK nigdy nie wymusi nadgodzin ponad etat/limit UZ!).
+        #    4) Obsada zmiany SRODEK w dzień dostawy: -800 * SCALE (obsadzana wyłącznie w ramach dostępnych godzin etatowych/zlecenia)
         if relax_constraints:
             for (d_idx, s_type), c_slack in critical_slack_vars.items():
-                objective_terms.append(c_slack * (-1_000_000 * SCALE))
+                objective_terms.append(c_slack * (-2_000_000 * SCALE))
             for (d_idx, s_type), k_slack in kasa_slack_vars.items():
-                objective_terms.append(k_slack * (-500_000 * SCALE))
+                objective_terms.append(k_slack * (-1_000_000 * SCALE))
             for d_idx, slack_v in delivery_slack_vars.items():
                 is_deliv = self.day_shifts[(d_idx, SolverShiftType.SRODEK)].is_delivery_shift
-                deliv_penalty = 50_000 if is_deliv else 5_000
+                deliv_penalty = 800 if is_deliv else 300
                 objective_terms.append(slack_v * (-deliv_penalty * SCALE))
             for e_idx in range(len(employees)):
-                # Kara -200 za minutę (-12_000 pkt za 1h), czyli ~102_000 pkt za zmianę 8.5h —
-                # znacznie mniej niż -1_000_000 pkt za brak obsady RANEK/ZAMKNIECIE, dzięki czemu
-                # solver ZAWSZE woli przydzielić nadgodziny niż zostawić nieobsadzone otwarcie lub zamknięcie!
-                objective_terms.append(hours_under_slack_vars[e_idx] * (-200))
-                objective_terms.append(hours_over_slack_vars[e_idx] * (-200))
+                objective_terms.append(hours_under_slack_vars[e_idx] * (-300))
+                objective_terms.append(hours_over_slack_vars[e_idx] * (-2000))
 
-        # 1. Waga 100 (Najwyższy priorytet miękki): Idealne trafienie w target_hours
-        # -100 pkt za każdą godzinę odchylenia = -100 jednostek (w skali *60) za każdą minutę odchylenia
+        # 1. Idealne trafienie w target_hours z silną ochroną przed przekraczaniem wymiaru (nadgodzinami):
+        #    - Niedobór poniżej target_hours: -150 za minutę (-150 * SCALE za godzinę = ~1275 * SCALE za zmianę 8.5h)
+        #    - Nadmiar powyżej target_hours: -600 za minutę (-600 * SCALE za godzinę = ~5100 * SCALE za zmianę 8.5h)
         for e_idx in range(len(employees)):
-            objective_terms.append(abs_target_diff_vars[e_idx] * (-WEIGHT_TARGET_HOURS))
+            objective_terms.append(under_target_vars[e_idx] * (-150))
+            objective_terms.append(over_target_vars[e_idx] * (-600))
 
         # 1b. Waga 500: Ręcznie zgłoszone dyspozycje na konkretną zmianę w danym dniu (requested_shifts)
         for e_idx, emp in enumerate(employees):
@@ -888,9 +913,11 @@ class ScheduleOptimizerEngine:
                         worked_day_vars[(e_idx, d_idx)] * (WEIGHT_COST_UOP_VS_UZ * SCALE)
                     )
 
-        # Delikatna kara (-2 pkt) za nadmiarową obsadę ponad min_staff, aby nie przypisywać zbędnych zmian UZ
+        # Silna kara (-600 pkt) za otwieranie opcjonalnej zmiany SRODEK bez dostawy lub nadobsadę,
+        # aby NIGDY nie przydzielać zbędnych zmian tylko dla premii za preferencję (+300 pkt),
+        # ale otwierać je, gdy pracownik potrzebuje godzin do wyrobienia target_hours (+1200 pkt)
         for over_v in overstaff_vars:
-            objective_terms.append(over_v * (-2 * SCALE))
+            objective_terms.append(over_v * (-600 * SCALE))
 
         model.Maximize(sum(objective_terms))
 
@@ -898,6 +925,7 @@ class ScheduleOptimizerEngine:
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = float(self.request.max_solve_time_seconds)
         solver.parameters.num_search_workers = 8
+        solver.parameters.relative_gap_limit = 0.002
 
         status_code = solver.Solve(model)
         solve_time = round(time_module.perf_counter() - t0, 4)
@@ -1074,7 +1102,28 @@ class ScheduleOptimizerEngine:
         logger.warning(
             "Uruchamiam Krok 3: Automatyczna relaksacja (Fallback) z bezwzględnym priorytetem dla zmian RANEK i ZAMKNIECIE."
         )
-        relaxed_result = self._solve_cp_sat(relax_constraints=True)
+        total_critical_minutes = sum(
+            self.day_shifts[(d_idx, s_type)].min_staff * self.day_shifts[(d_idx, s_type)].duration_min
+            for d_idx, d in enumerate(self.days)
+            if self.is_day_open(d)
+            for s_type in (SolverShiftType.RANEK, SolverShiftType.ZAMKNIECIE)
+        )
+        total_max_contract_minutes = sum(self.emp_max_minutes.values())
+
+        # Jeśli pula godzin kontraktowych zespołu pokrywa zmiany kluczowe (RANEK + ZAMKNIECIE),
+        # najpierw rozwiązujemy z TWARDĄ blokadą nadgodzin (allow_overtime_slack=False),
+        # aby NIGDY nie przekroczyć limitów godzinowych pracowników na poczet zmian SRODEK.
+        relaxed_result = None
+        if total_max_contract_minutes >= total_critical_minutes:
+            candidate = self._solve_cp_sat(relax_constraints=True, allow_overtime_slack=False)
+            if candidate.is_feasible:
+                has_critical_shortage = any("[KRYTYCZNE]" in w for w in candidate.warnings)
+                if not has_critical_shortage:
+                    relaxed_result = candidate
+
+        if relaxed_result is None:
+            relaxed_result = self._solve_cp_sat(relax_constraints=True, allow_overtime_slack=True)
+
         if relaxed_result.is_feasible:
             for c_msg in audit_conflicts:
                 if c_msg not in relaxed_result.warnings:

@@ -1037,5 +1037,131 @@ def test_preference_closing_never_assigned_morning_and_vice_versa_full_month():
             )
 
 
+def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_deliveries():
+    """
+    Reprodukuje produkcyjny scenariusz stycznia (2027-01, brak oddanej dyspozycji przez pracowników),
+    w którym sklep ma skonfigurowane dostawy w każdy dzień tygodnia (0..6):
+    - 3 pracowników UoP (cel: 152.0h), w tym 1 z preferencją RANEK i 1 z preferencją ZAMKNIECIE
+    - 2 pracowników UZ (cel/limit: 140.0h oraz 80.0h)
+    Weryfikuje, że:
+    - Żaden pracownik UoP nie dostaje 180h (wszyscy mieszczą się w okolicach etatu ~151-153h),
+    - Żaden pracownik UZ nie przekracza swojego limitu (<= 140h oraz <= 80h, nigdy 147h ani 220h),
+    - Żadna zmiana nie ma podwójnej obsady (dokładnie 1 osoba na RANEK i 1 na ZAMKNIECIE każdego dnia).
+    """
+    shifts = [
+        ShiftConfig(shift_type=SolverShiftType.RANEK, start_time="06:00", end_time="14:30", min_staff=1),
+        ShiftConfig(shift_type=SolverShiftType.SRODEK, start_time="14:00", end_time="21:00", min_staff=0),
+        ShiftConfig(shift_type=SolverShiftType.ZAMKNIECIE, start_time="14:30", end_time="23:00", min_staff=1),
+    ]
+    deliveries = [
+        DeliverySlot(day_of_week=dow, delivery_time="ranek", required_middle_staff=1)
+        for dow in range(7)
+    ]
+    daily_shift_hours = {}
+    for day_num in range(1, 32):
+        d_obj = date(2027, 1, day_num)
+        if d_obj.weekday() == 6:
+            daily_shift_hours[d_obj.isoformat()] = {
+                "RANEK": ("09:00", "15:00"),
+                "SRODEK": ("14:00", "21:00"),
+                "ZAMKNIECIE": ("15:00", "21:00"),
+            }
+        else:
+            daily_shift_hours[d_obj.isoformat()] = {
+                "RANEK": ("06:00", "14:30"),
+                "SRODEK": ("14:00", "21:00"),
+                "ZAMKNIECIE": ("14:30", "23:00"),
+            }
+
+    employees = [
+        EmployeeInput(
+            id="uop_1",
+            first_name="Weronika",
+            last_name="Ciążyńska",
+            contract_type=SolverContractType.UOP,
+            fte=1.0,
+            target_hours=152.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+        ),
+        EmployeeInput(
+            id="uop_close",
+            first_name="Maria",
+            last_name="Pozańska",
+            contract_type=SolverContractType.UOP,
+            fte=1.0,
+            target_hours=152.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_ZAMKNIECIE,
+            preferred_shifts=[SolverShiftType.ZAMKNIECIE],
+        ),
+        EmployeeInput(
+            id="uop_morn",
+            first_name="Daria",
+            last_name="Moskal",
+            contract_type=SolverContractType.UOP,
+            fte=1.0,
+            target_hours=152.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+            preferences=ShiftPreference.PREFER_RANEK,
+            preferred_shifts=[SolverShiftType.RANEK],
+        ),
+        EmployeeInput(
+            id="uz_140",
+            first_name="Krzysztof",
+            last_name="Janik",
+            contract_type=SolverContractType.UZ,
+            min_hours=0.0,
+            max_hours=140.0,
+            target_hours=140.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+        ),
+        EmployeeInput(
+            id="uz_80",
+            first_name="Tymoteusz",
+            last_name="Makochon",
+            contract_type=SolverContractType.UZ,
+            min_hours=0.0,
+            max_hours=80.0,
+            target_hours=80.0,
+            role_permissions=RolePermission.KASA_I_SKLEP,
+        ),
+    ]
+
+    request = ScheduleGenerationRequest(
+        period="2027-01",
+        shifts=shifts,
+        deliveries=deliveries,
+        employees=employees,
+        nominal_monthly_hours=152.0,
+        daily_shift_hours=daily_shift_hours,
+        strict_audit=False,
+        max_solve_time_seconds=3.0,
+    )
+
+    engine = ScheduleOptimizerEngine(request)
+    response = engine.generate()
+
+    assert response.is_feasible is True
+
+    # 1. Weryfikacja godzin UoP (~152h, nigdy 180h) oraz UZ (<= 140h i <= 80h, nigdy 147h ani 220h)
+    for emp_id in ("uop_1", "uop_close", "uop_morn"):
+        w_h = response.hours_summary[emp_id].worked_hours
+        assert 145.0 <= w_h <= 156.0, f"Pracownik UoP {emp_id} otrzymał nieprawidłową liczbę godzin: {w_h}h (cel: 152h)"
+
+    assert response.hours_summary["uz_140"].worked_hours <= 140.0, (
+        f"Pracownik UZ 140h przekroczył limit: {response.hours_summary['uz_140'].worked_hours}h"
+    )
+    assert response.hours_summary["uz_80"].worked_hours <= 80.0, (
+        f"Pracownik UZ 80h przekroczył limit: {response.hours_summary['uz_80'].worked_hours}h"
+    )
+
+    # 2. Weryfikacja 100% obsady RANEK i ZAMKNIECIE bez dublowania obsady (dokładnie 1 osoba)
+    for d_str, day_map in response.daily_schedule.items():
+        assert len(day_map["RANEK"]) == 1, f"Dzień {d_str}: nieprawidłowa obsada RANEK ({day_map['RANEK']})"
+        assert len(day_map["ZAMKNIECIE"]) == 1, f"Dzień {d_str}: nieprawidłowa obsada ZAMKNIECIE ({day_map['ZAMKNIECIE']})"
+        assert len(day_map["SRODEK"]) <= 1, f"Dzień {d_str}: zduplikowana obsada SRODEK ({day_map['SRODEK']})"
+
+
+
 
 

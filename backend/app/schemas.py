@@ -470,6 +470,7 @@ class UserResponse(UserBase):
     is_subscription_active: Optional[bool] = True
     subscription_plan: Optional[str] = "unlimited_free_trial"
     is_lifetime_free: Optional[bool] = False
+    subscription_expired: Optional[bool] = False
     planned_stores_count: Optional[int] = 1
     selected_plan: Optional[str] = None
 

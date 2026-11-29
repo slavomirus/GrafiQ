@@ -1,7 +1,7 @@
 # Plik: backend/app/dependencies.py
 
 import logging
-from fastapi import Depends, HTTPException, status, Header, Query
+from fastapi import Depends, HTTPException, status, Header, Query, Request
 from fastapi.security import OAuth2PasswordBearer
 from jwt import PyJWTError
 from bson import ObjectId
@@ -116,16 +116,21 @@ async def get_current_user(
     return user
 
 async def get_current_active_user(
+    request: Request,
     current_user: dict = Depends(get_current_user),
     db: motor.motor_asyncio.AsyncIOMotorClient = Depends(get_db)
 ):
-    """Sprawdza, czy użytkownik jest aktywny lub musi zmienić hasło oraz czy ma ważną subskrypcję."""
+    """Sprawdza, czy użytkownik jest aktywny lub musi zmienić hasło oraz czy ma ważną subskrypcję.
+    Przy wygasłej subskrypcji żądania odczytu (GET/HEAD/OPTIONS) są dozwolone w trybie podglądu,
+    a akcje zapisu (POST/PUT/PATCH/DELETE) są blokowane paywallem (z wyjątkiem /payments, /auth, FCM).
+    """
     if current_user.get("status") not in [models.UserStatus.ACTIVE.value, "needs_password_change"]:
         raise HTTPException(status_code=403, detail="Inactive user")
 
-    # --- Blokada Dostępu (Paywall) ---
+    # --- Blokada Dostępu (Paywall Read-Only) ---
     role = current_user.get("role")
     franchise_code = current_user.get("franchise_code")
+    current_user["subscription_expired"] = False
 
     if role in [models.UserRole.FRANCHISEE.value, models.UserRole.EMPLOYEE.value] and franchise_code:
         # Znajdź właściciela (franczyzobiorcę) tego sklepu
@@ -160,16 +165,28 @@ async def get_current_active_user(
                 is_access_valid = has_free_access or has_valid_subscription
 
             if not is_access_valid:
-                if role == models.UserRole.FRANCHISEE.value:
-                    raise HTTPException(
-                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                        detail="subscription_expired"
-                    )
-                else:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="franchise_subscription_expired"
-                    )
+                current_user["subscription_expired"] = True
+                req_path = request.url.path if request and request.url else ""
+                req_method = (request.method or "GET").upper() if request else "GET"
+
+                is_read_only_method = req_method in ("GET", "HEAD", "OPTIONS")
+                is_allowed_write_path = (
+                    req_path.startswith("/payments")
+                    or req_path.startswith("/auth")
+                    or req_path == "/users/me/fcm-token"
+                )
+
+                if not is_read_only_method and not is_allowed_write_path:
+                    if role == models.UserRole.FRANCHISEE.value:
+                        raise HTTPException(
+                            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                            detail="subscription_expired"
+                        )
+                    else:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="franchise_subscription_expired"
+                        )
 
     return current_user
 

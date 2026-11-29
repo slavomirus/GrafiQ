@@ -133,32 +133,34 @@ async def get_current_active_user(
     current_user["subscription_expired"] = False
 
     if role in [models.UserRole.FRANCHISEE.value, models.UserRole.EMPLOYEE.value] and franchise_code:
-        # Znajdź właściciela (franczyzobiorcę) tego sklepu
-        # Właściciel zazwyczaj ma franchise_codes zawierające ten kod i rolę FRANCHISEE
-        franchisee = None
+        # Znajdź właściciela / właścicieli (franczyzobiorców) tego sklepu
         if role == models.UserRole.FRANCHISEE.value:
-            franchisee = current_user
+            franchisees = [current_user]
         else:
-            franchisee = await db.users.find_one({
+            franchisees = await db.users.find({
                 "role": models.UserRole.FRANCHISEE.value,
                 "$or": [
                     {"franchise_code": franchise_code},
                     {"franchise_codes": franchise_code}
                 ]
-            })
+            }).to_list(length=None)
 
-        if franchisee:
-            if franchisee.get("is_lifetime_free"):
-                return current_user
+        if franchisees:
+            now = datetime.utcnow()
+            is_access_valid = False
+            for f in franchisees:
+                if f.get("is_lifetime_free"):
+                    is_access_valid = True
+                    break
+                free_access_until = f.get("free_access_until")
+                subscription_valid_until = f.get("subscription_valid_until")
+                is_premium = f.get("is_subscription_active", False) or f.get("isPremium", False)
 
-            free_access_until = franchisee.get("free_access_until")
-            subscription_valid_until = franchisee.get("subscription_valid_until")
-            is_premium = franchisee.get("is_subscription_active", False) or franchisee.get("isPremium", False)
-            
-            has_free_access = bool(free_access_until and free_access_until > datetime.utcnow())
-            has_valid_subscription = bool(is_premium and subscription_valid_until and subscription_valid_until > datetime.utcnow())
-
-            is_access_valid = has_free_access or has_valid_subscription
+                has_free_access = bool(free_access_until and free_access_until > now)
+                has_valid_subscription = bool(is_premium and subscription_valid_until and subscription_valid_until > now)
+                if has_free_access or has_valid_subscription:
+                    is_access_valid = True
+                    break
 
             if not is_access_valid:
                 current_user["subscription_expired"] = True

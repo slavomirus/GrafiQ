@@ -516,18 +516,21 @@ async def get_user(
 @router.post("/me/fcm-token", response_model=schemas.MessageResponse)
 async def register_fcm_token(
     token_data: schemas.FCMTokenRequest,
-    current_user: dict = Depends(get_current_active_user),
+    current_user: dict = Depends(get_current_user),
     db: motor.motor_asyncio.AsyncIOMotorDatabase = Depends(get_db)
 ):
     """Rejestruje token FCM dla powiadomień push."""
-    token = token_data.token
-    
+    token = (token_data.token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Pusty token FCM.")
+
     # Dodaj token do listy (jeśli go nie ma)
     await db.users.update_one(
         {"_id": current_user["_id"]},
         {"$addToSet": {"fcm_tokens": token}}
     )
-    
+    logger.info(f"Zarejestrowano token FCM dla użytkownika {current_user.get('email')}")
+
     return {"message": "Token FCM zarejestrowany."}
 
 

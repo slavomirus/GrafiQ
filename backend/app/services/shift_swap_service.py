@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, time, date
+from datetime import datetime, time, date, timezone
 from typing import List, Optional
 import motor.motor_asyncio
 from bson import ObjectId
@@ -301,12 +301,12 @@ async def offer_shift(
         raise HTTPException(status_code=400, detail="Ta zmiana jest już wystawiona na giełdzie.")
         
     swap_doc = {
-        "requester_id": requester_id,
+        "requester_id": requester_oid,
         "franchise_code": franchise_code,
         "my_date": datetime.combine(request.my_date, time.min),
         "my_shift_name": actual_shift_name,
         "status": schemas.SwapStatus.AVAILABLE.value,
-        "created_at": datetime.utcnow()
+        "created_at": datetime.now(timezone.utc)
     }
     
     result = await db.shift_swaps.insert_one(swap_doc)
@@ -519,3 +519,43 @@ async def approve_marketplace_claim(
             data={"type": "swap_rejected"}
         )
         return {"message": "Wniosek z giełdy został odrzucony. Zmiana wróciła na giełdę."}
+
+
+async def cancel_swap_offer(
+    db: motor.motor_asyncio.AsyncIOMotorDatabase,
+    swap_id: str,
+    current_user: dict
+) -> schemas.MessageResponse:
+    """Pozwala autorowi oferty (lub franczyzobiorcy sklepu) zdjąć/usunąć zmianę z giełdy."""
+    try:
+        oid = ObjectId(swap_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Nieprawidłowe ID oferty.")
+
+    swap = await db.shift_swaps.find_one({"_id": oid})
+    if not swap:
+        raise HTTPException(status_code=404, detail="Oferta nie została znaleziona.")
+
+    user_id = str(current_user["_id"])
+    is_owner = str(swap.get("requester_id")) == user_id
+    is_store_admin = (
+        current_user.get("role") in [models.UserRole.FRANCHISEE.value, models.UserRole.ADMIN.value]
+        and swap.get("franchise_code") == current_user.get("franchise_code")
+    )
+    if not (is_owner or is_store_admin):
+        raise HTTPException(status_code=403, detail="Brak uprawnień do usunięcia tej oferty.")
+
+    if swap.get("status") in [schemas.SwapStatus.ACCEPTED.value]:
+        raise HTTPException(status_code=400, detail="Nie można wycofać już zaakceptowanej wymiany.")
+
+    if swap.get("status") == schemas.SwapStatus.CANCELLED.value:
+        return {"message": "Oferta została już zdjęta z giełdy."}
+
+    await db.shift_swaps.update_one(
+        {"_id": oid},
+        {"$set": {
+            "status": schemas.SwapStatus.CANCELLED.value,
+            "updated_at": datetime.now(timezone.utc)
+        }}
+    )
+    return {"message": "Zmiana została zdjęta z giełdy."}

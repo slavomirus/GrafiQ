@@ -583,23 +583,23 @@ class ScheduleGenerator:
         return True
 
     def _get_max_hours(self, emp: Employee) -> float:
-        """Zwraca maksymalny dopuszczalny wymiar godzin dla pracownika."""
+        """Zwraca maksymalny dopuszczalny wymiar godzin dla pracownika na podstawie ustawień nadgodzin (%)."""
         if emp.target_hours <= 0:
             return 0.0
         if emp.is_uop:
             uop_pct = float(self.store_settings.get("uop_overtime_percent") or 0)
             if uop_pct > 0:
-                return emp.target_hours * (1.0 + uop_pct / 100.0)
-            # Gdy brak nadgodzin %, dopuszczamy tolerancję +5h (np. dla zmian 8.5h), aby pracownik nie spadł poniżej etatu
-            return emp.target_hours + 5.0
+                return round(emp.target_hours * (1.0 + uop_pct / 100.0), 2)
+            # Gdy 0% nadgodzin UoP, dopuszczamy Próg 1 do +1 zmiany (+8.5h), aby pracownik zawsze wyrobił >= 100% etatu
+            return round(emp.target_hours + 8.5, 2)
         if emp.is_franchisee:
-            return emp.target_hours * 1.1
+            return round(emp.target_hours * 1.1, 2)
         uz_pct_raw = self.store_settings.get("uz_overtime_percent")
         if uz_pct_raw is None:
             uz_pct = 0.0
         else:
-            uz_pct = float(uz_pct_raw) if self.store_settings.get("allow_overtime", False) else 0.0
-        return emp.target_hours * (1.0 + uz_pct / 100.0)
+            uz_pct = max(0.0, float(uz_pct_raw))
+        return round(emp.target_hours * (1.0 + uz_pct / 100.0), 2)
 
     def _assign(self, emp: Employee, shift: ShiftDemand):
         emp.assigned_shifts.append(shift)
@@ -1116,7 +1116,7 @@ class ScheduleGenerator:
                         fte=emp.fte_or_target if emp.is_uop else None,
                         target_hours=emp.target_hours,
                         min_hours=0.0 if not emp.is_uop else None,
-                        max_hours=emp.target_hours if not emp.is_uop else None,
+                        max_hours=self._get_max_hours(emp),
                         role_permissions=emp.store_roles or "KASA_I_SKLEP",
                         leaves=emp_leaves,
                         unavailability=emp_unav,

@@ -350,9 +350,13 @@ class ScheduleOptimizerEngine:
 
                 target_min = int(round(target_h * 60))
                 self.emp_target_minutes[emp.id] = target_min
-                # Tolerancja 1 zmiany dla UoP (Próg 1 pozwala na dociągnięcie etatu do +1 zmiany, np. 160h -> 167h)
                 self.emp_min_minutes[emp.id] = max(0, target_min - self.max_single_shift_minutes)
-                self.emp_max_minutes[emp.id] = target_min + self.max_single_shift_minutes
+                # Jeśli podano max_hours (np. z ustawienia Nadgodziny UOP %: 25%, 50%, 60%), respektuj go;
+                # w przeciwnym razie (lub dla 0%) stosuj Próg 1 do +1 zmiany (+8.5h)
+                if emp.max_hours is not None and int(round(float(emp.max_hours) * 60)) > target_min:
+                    self.emp_max_minutes[emp.id] = int(round(float(emp.max_hours) * 60))
+                else:
+                    self.emp_max_minutes[emp.id] = target_min + self.max_single_shift_minutes
             else:
                 # Umowa Zlecenie (UZ)
                 self.emp_leave_minutes[emp.id] = 0
@@ -823,19 +827,25 @@ class ScheduleOptimizerEngine:
                 objective_terms.append(k_slack * (-1_000_000 * SCALE))
             for d_idx, slack_v in delivery_slack_vars.items():
                 is_deliv = self.day_shifts[(d_idx, SolverShiftType.SRODEK)].is_delivery_shift
-                deliv_penalty = 1_100 if is_deliv else 300
+                deliv_penalty = 1_800 if is_deliv else 600
                 objective_terms.append(slack_v * (-deliv_penalty * SCALE))
             for e_idx in range(len(employees)):
                 objective_terms.append(hours_under_slack_vars[e_idx] * (-500))
                 objective_terms.append(hours_over_slack_vars[e_idx] * (-2000))
 
-        # 1. PROGOWY SYSTEM KAR GODZINOWYCH (Progressive Piecewise-Linear Thresholds):
-        #    Dla UoP (etat): lepiej wyrobić pełny etat z lekkim plusem (np. 160h..167h / 160h) niż spaść poniżej etatu (153h/160h czy 159h/160h),
-        #    ale przekroczenie powyżej +1 zmiany (+8.5h) wpada w bardzo strome progi blokujące nadgodziny rzędu 180h.
-        #    Dla UZ (zlecenie): progi chronią przed przekraczaniem limitu zlecenia i równomiernie rozkładają obciążenie.
+        # 1. PROGOWY SYSTEM KAR GODZINOWYCH (Dynamiczne Progi skalowane wg ustawień Nadgodziny UoP % i UZ %):
+        #    - Wewnątrz dozwolonego limitu nadgodzin (allowed_over_min = max_min - target_min):
+        #      łagodne, progresywne pod-progi (koszt zmiany < 1_800 * SCALE za dostawę SRODEK), dzięki czemu
+        #      włączenie 25%/50% nadgodzin aktywnie obsadza wszystkie brakujące zmiany SRODEK i rozkłada
+        #      nadgodziny równomiernie po zespole.
+        #    - Powyżej dozwolonego limitu (o_var > allowed_over_min, lub przy ustawieniu 0% nadgodzin):
+        #      zaporowy skok kary (-1400/min + -2000/min over_slack), blokujący przekraczanie limitu!
         for e_idx, emp in enumerate(employees):
             u_var = under_target_vars[e_idx]
             o_var = over_target_vars[e_idx]
+            target_min = self.emp_target_minutes[emp.id]
+            max_min = self.emp_max_minutes[emp.id]
+            allowed_over_min = max(0, max_min - target_min)
 
             if emp.contract_type == SolverContractType.UOP:
                 # --- UoP: NIEDOBÓR PONIŻEJ ETATU (silnie karany, by zawsze dociągać >= 100% etatu) ---
@@ -850,16 +860,24 @@ class ScheduleOptimizerEngine:
                 model.Add(u_t3 >= u_var - 510)
                 objective_terms.append(u_t3 * (-2500))
 
-                # --- UoP: NADWYŻKA PONAD ETAT (łagodny Próg 1 do +8.5h, np. 160h->167h, stromy powyżej +8.5h) ---
-                # Próg 1 (0..+8.5h ponad etat, np. 160h..168.5h): tylko -80 / min
-                objective_terms.append(o_var * (-80))
-                # Próg 2 (> +8.5h ponad etat): dodatkowe -1400 / min (łącznie z over_slack -3480 / min)
+                # --- UoP: NADWYŻKA PONAD ETAT (skalowana wg allowed_over_min z ustawienia Nadgodziny UOP %) ---
+                t1_first_shift = 510  # Pierwsza zmiana ponad etat (+8.5h, np. 160h -> 167.5h)
+                t1_cap = max(510, allowed_over_min)
+                # Pod-próg 1a (0 .. +8.5h ponad etat): łagodne -60 / min, by zawsze dociągnąć etat do ~160-167h
+                objective_terms.append(o_var * (-60))
+                # Pod-próg 1b (+8.5h .. 100% dozwolonych nadgodzin UoP, np. przy 25%): dodatkowe -95 / min (łącznie -155 / min),
+                # aby powyżej +1 zmiany na UoP solver chętniej dociągał również zleceniobiorców (UZ z 50% nadgodzin)
+                if t1_cap > t1_first_shift:
+                    o_t1b = model.NewIntVar(0, max_month_minutes, f"uop_over_t1b_e{e_idx}")
+                    model.Add(o_t1b >= o_var - t1_first_shift)
+                    objective_terms.append(o_t1b * (-95))
+                # Próg 2 (powyżej dozwolonych nadgodzin UoP): dodatkowe -1400 / min (łącznie z over_slack ~3500 / min)
                 o_t2 = model.NewIntVar(0, max_month_minutes, f"uop_over_t2_e{e_idx}")
-                model.Add(o_t2 >= o_var - 510)
+                model.Add(o_t2 >= o_var - t1_cap)
                 objective_terms.append(o_t2 * (-1400))
-                # Próg 3 (> +14h ponad etat): dodatkowe -3500 / min (całkowita blokada 180h+)
+                # Próg 3 (znacznie powyżej dozwolonych nadgodzin UoP): dodatkowe -3500 / min
                 o_t3 = model.NewIntVar(0, max_month_minutes, f"uop_over_t3_e{e_idx}")
-                model.Add(o_t3 >= o_var - 840)
+                model.Add(o_t3 >= o_var - (t1_cap + 330))
                 objective_terms.append(o_t3 * (-3500))
             else:
                 # --- UZ: NIEDOBÓR PONIŻEJ CELU ---
@@ -868,16 +886,29 @@ class ScheduleOptimizerEngine:
                 model.Add(uz_u_t2 >= u_var - 510)
                 objective_terms.append(uz_u_t2 * (-360))
 
-                # --- UZ: PRZEKROCZENIE POWYŻEJ CELU / LIMITU ---
-                # Próg 1 (0..+6h ponad cel): -300 / min
-                objective_terms.append(o_var * (-300))
-                # Próg 2 (> +6h ponad cel): dodatkowe -1200 / min
+                # --- UZ: PRZEKROCZENIE POWYŻEJ CELU / LIMITU (skalowane wg allowed_over_min z Nadgodziny UZL %) ---
+                if allowed_over_min > 0:
+                    # Gdy administrator włączył nadgodziny UZL (np. 25%, 50%, 60%):
+                    # 3 równomierne pod-progi wewnątrz dozwolonej puli [0 .. allowed_over_min]
+                    s1 = max(180, allowed_over_min // 3)
+                    s2 = max(360, (2 * allowed_over_min) // 3)
+                    objective_terms.append(o_var * (-75))
+                    uz_o_s2 = model.NewIntVar(0, max_month_minutes, f"uz_over_s2_e{e_idx}")
+                    model.Add(uz_o_s2 >= o_var - s1)
+                    objective_terms.append(uz_o_s2 * (-35))
+                    uz_o_s3 = model.NewIntVar(0, max_month_minutes, f"uz_over_s3_e{e_idx}")
+                    model.Add(uz_o_s3 >= o_var - s2)
+                    objective_terms.append(uz_o_s3 * (-40))
+                else:
+                    # Gdy 0% nadgodzin UZL: już od 1. minuty ponad cel wysoka kara bazowa
+                    objective_terms.append(o_var * (-300))
+
+                # Próg zaporowy powyżej dozwolonego limitu max_min (allowed_over_min):
                 uz_o_t2 = model.NewIntVar(0, max_month_minutes, f"uz_over_t2_e{e_idx}")
-                model.Add(uz_o_t2 >= o_var - 360)
-                objective_terms.append(uz_o_t2 * (-1200))
-                # Próg 3 (> +12h ponad cel): dodatkowe -4000 / min (całkowita blokada 147h/80h czy 220h)
+                model.Add(uz_o_t2 >= o_var - allowed_over_min)
+                objective_terms.append(uz_o_t2 * (-1400))
                 uz_o_t3 = model.NewIntVar(0, max_month_minutes, f"uz_over_t3_e{e_idx}")
-                model.Add(uz_o_t3 >= o_var - 720)
+                model.Add(uz_o_t3 >= o_var - (allowed_over_min + 360))
                 objective_terms.append(uz_o_t3 * (-4000))
 
         # 1b. Waga 500 + Progi stopniowej kary za odchylenie od zgłoszonej dyspozycji (requested_shifts)

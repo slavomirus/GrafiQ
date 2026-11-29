@@ -1174,6 +1174,29 @@ def test_january_no_dispositions_never_inflates_uop_or_uz_hours_for_daily_delive
         )
         assert len(day_map["SRODEK"]) <= 1, f"Dzień {d_str}: zduplikowana obsada SRODEK ({day_map['SRODEK']})"
 
+    # 3. Weryfikacja ustawienia Nadgodziny UoP = 25% (max 190h) oraz Nadgodziny UZL = 50% (max 210h / 120h):
+    #    Po włączeniu nadgodzin solver wykorzystuje dozwoloną pulę i obsadza 100% zmian SRODEK (31/31 dni)!
+    ot_employees = [
+        emp.model_copy(
+            update={
+                "max_hours": round(emp.target_hours * 1.25, 2)
+                if emp.contract_type == SolverContractType.UOP
+                else round(emp.target_hours * 1.50, 2)
+            }
+        )
+        for emp in employees
+    ]
+    ot_request = request.model_copy(update={"employees": ot_employees})
+    ot_response = ScheduleOptimizerEngine(ot_request).generate()
+
+    assert ot_response.is_feasible is True
+    assert len(ot_response.warnings) == 0, f"Przy 25% UoP i 50% UZ wszystkie zmiany powinny być obsadzone: {ot_response.warnings}"
+    for d_str, day_map in ot_response.daily_schedule.items():
+        assert len(day_map["SRODEK"]) == 1, f"Dzień {d_str}: przy włączonych nadgodzinach 25%/50% SRODEK musi być obsadzony!"
+        assert len(day_map["RANEK"]) == 1
+        expected_close = 2 if d_str in promo_days else 1
+        assert len(day_map["ZAMKNIECIE"]) == expected_close
+
 
 
 

@@ -464,11 +464,9 @@ class UserResponse(UserBase):
     monthly_hours_target: Optional[int] = None
     employment_start_date: Optional[datetime] = None
     agreements: Optional[Agreements] = None
-    ### GOD MODE ###
-    free_access_until: Optional[datetime] = Field(default_factory=lambda: datetime.utcnow() + timedelta(days=3650))
-    ### GOD MODE ###
-    is_subscription_active: Optional[bool] = True
-    subscription_plan: Optional[str] = "unlimited_free_trial"
+    free_access_until: Optional[datetime] = None
+    is_subscription_active: Optional[bool] = False
+    subscription_plan: Optional[str] = None
     is_lifetime_free: Optional[bool] = False
     subscription_expired: Optional[bool] = False
     planned_stores_count: Optional[int] = 1

@@ -125,6 +125,12 @@ async def register_franchisee(user: schemas.UserCreateFranchisee,
         "agreements": agreements_data,
         "planned_stores_count": planned_stores,
         "selected_plan": selected_plan,
+        "free_access_until": None,
+        "subscription_valid_until": None,
+        "is_subscription_active": False,
+        "isPremium": False,
+        "subscription_plan": None,
+        "is_lifetime_free": False,
     }
 
     # Sprawdzenie kodu polecającego / rabatowego przed dodaniem usera

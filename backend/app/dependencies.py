@@ -158,11 +158,7 @@ async def get_current_active_user(
             has_free_access = bool(free_access_until and free_access_until > datetime.utcnow())
             has_valid_subscription = bool(is_premium and subscription_valid_until and subscription_valid_until > datetime.utcnow())
 
-            # Bezpieczny fallback dla istniejących kont bez skonfigurowanych pól subskrypcyjnych
-            if free_access_until is None and subscription_valid_until is None:
-                is_access_valid = True
-            else:
-                is_access_valid = has_free_access or has_valid_subscription
+            is_access_valid = has_free_access or has_valid_subscription
 
             if not is_access_valid:
                 current_user["subscription_expired"] = True

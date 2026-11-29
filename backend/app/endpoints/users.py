@@ -276,6 +276,17 @@ async def add_l4_leave_endpoint(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Wystąpił wewnętrzny błąd serwera.")
 
 
+@router.get("/me/preferences", response_model=schemas.UserPreferences)
+async def get_my_preferences(
+    current_user: dict = Depends(get_current_active_user),
+):
+    """Zwraca preferencje pracy zalogowanego użytkownika."""
+    raw_prefs = current_user.get("preferences") or {}
+    if isinstance(raw_prefs, dict):
+        return schemas.UserPreferences(**raw_prefs)
+    return schemas.UserPreferences()
+
+
 @router.put("/me/preferences", response_model=schemas.UserPreferences)
 async def update_my_preferences(
     preferences_data: schemas.UserPreferences,

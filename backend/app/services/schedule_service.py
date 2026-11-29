@@ -612,14 +612,24 @@ async def publish_schedule_draft(db: motor.motor_asyncio.AsyncIOMotorDatabase, d
         "status": "published",
         "created_at": published_at
     }
-    await db.schedules.update_one(
+    update_res = await db.schedules.update_one(
         {"franchise_code": franchise_code, "start_date": start_date, "end_date": end_date},
         {"$set": nested_schedule_doc},
         upsert=True
     )
+    published_id = update_res.upserted_id
+    if not published_id:
+        published_doc = await db.schedules.find_one(
+            {"franchise_code": franchise_code, "start_date": start_date, "end_date": end_date},
+            {"_id": 1}
+        )
+        published_id = published_doc["_id"] if published_doc else None
 
     await db.schedule_drafts.delete_one({"_id": draft_object_id})
-    return {"detail": "Grafik został pomyślnie opublikowany."}
+    return {
+        "detail": "Grafik został pomyślnie opublikowany.",
+        "schedule_id": str(published_id) if published_id else None,
+    }
 
 async def delete_published_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, schedule_id: str, current_user: dict):
     try:

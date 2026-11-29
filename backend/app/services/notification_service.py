@@ -83,12 +83,23 @@ async def send_push_to_user(
             for k, v in data.items():
                 safe_data[k] = str(v)
 
+        android_config = messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(
+                channel_id="grafiq_alerts_high",
+                priority="high",
+                default_sound=True,
+                default_vibrate_timings=True,
+            ),
+        )
+
         message = messaging.MulticastMessage(
             notification=messaging.Notification(
                 title=title,
                 body=body,
             ),
             data=safe_data,
+            android=android_config,
             tokens=tokens,
         )
 
@@ -109,6 +120,7 @@ async def send_push_to_user(
                         single_msg = messaging.Message(
                             notification=messaging.Notification(title=title, body=body),
                             data=safe_data,
+                            android=android_config,
                             token=token
                         )
                         messaging.send(single_msg)
@@ -128,6 +140,7 @@ async def send_push_to_user(
                     single_msg = messaging.Message(
                         notification=messaging.Notification(title=title, body=body),
                         data=safe_data,
+                        android=android_config,
                         token=token
                     )
                     messaging.send(single_msg)

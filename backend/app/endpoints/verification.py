@@ -51,6 +51,29 @@ async def verify_email_with_code(
                 "$unset": {"verification_code": "", "verification_code_expires_at": ""}
             }
         )
+
+        # Jeśli nowe konto użyło kodu polecającego, przyznaj właścicielowi kodu +1 miesiąc (30 dni)
+        # dopiero teraz, gdy nowe konto stało się w pełni AKTYWNE w systemie!
+        pending_code = user.get("pending_referral_reward_code")
+        if pending_code and not user.get("referral_owner_rewarded"):
+            code_doc = await db.referral_codes.find_one({"code": pending_code})
+            if code_doc and code_doc.get("owner_id"):
+                owner = await db.users.find_one({"_id": code_doc["owner_id"]})
+                if owner and owner["_id"] != user["_id"]:
+                    now_dt = datetime.utcnow()
+                    owner_free_until = owner.get("free_access_until")
+                    if not owner_free_until or owner_free_until < now_dt:
+                        new_owner_date = now_dt + timedelta(days=30)
+                    else:
+                        new_owner_date = owner_free_until + timedelta(days=30)
+                    await db.users.update_one(
+                        {"_id": owner["_id"]},
+                        {"$set": {"free_access_until": new_owner_date}}
+                    )
+            await db.users.update_one(
+                {"_id": user["_id"]},
+                {"$set": {"referral_owner_rewarded": True}}
+            )
         
         try:
             await send_welcome_email(email=user["email"], first_name=user["first_name"])

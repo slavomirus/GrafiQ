@@ -103,6 +103,9 @@ async def register_franchisee(user: schemas.UserCreateFranchisee,
         "ipAddress": extract_client_ip(request)
     }
 
+    planned_stores = int(user.planned_stores_count or 1)
+    selected_plan = user.selected_plan or f"plan_{planned_stores}_stores"
+
     new_user_data = {
         "email": user.email,
         "first_name": user.first_name,
@@ -119,41 +122,45 @@ async def register_franchisee(user: schemas.UserCreateFranchisee,
         "verification_code": verification_code,
         "verification_code_expires_at": now + timedelta(minutes=15),
         "preferences": schemas.UserPreferences().dict(),
-        "agreements": agreements_data
+        "agreements": agreements_data,
+        "planned_stores_count": planned_stores,
+        "selected_plan": selected_plan,
     }
 
-    # Sprawdzenie kodu polecającego przed dodaniem usera
+    # Sprawdzenie kodu polecającego / rabatowego przed dodaniem usera
     referral_code_doc = None
     if user.referral_code:
-        code_str = user.referral_code.strip()
+        code_str = user.referral_code.strip().upper()
         referral_code_doc = await db.referral_codes.find_one({"code": code_str})
         if not referral_code_doc:
-            raise HTTPException(status_code=400, detail="Nieprawidłowy kod polecający.")
+            raise HTTPException(status_code=400, detail="Nieprawidłowy kod polecający lub rabatowy.")
         if referral_code_doc.get("uses_left", 0) <= 0:
             raise HTTPException(status_code=400, detail="Ten kod osiągnął maksymalną liczbę użyć.")
-            
-        # Zastosuj bonus dla nowego usera od razu
-        new_user_data["free_access_until"] = now + timedelta(days=90)
+
+        reward_type = referral_code_doc.get("reward_type", "referral")
         new_user_data["used_referral_code"] = code_str
+
+        if reward_type == "lifetime":
+            # Kod VIP / Dożywotni: darmowy dostęp na zawsze (bez limitu daty)
+            new_user_data["is_lifetime_free"] = True
+            new_user_data["is_subscription_active"] = True
+            new_user_data["isPremium"] = True
+            new_user_data["subscription_plan"] = "Kod VIP (Dożywotni)"
+            new_user_data["free_access_until"] = datetime(2099, 12, 31, 23, 59, 59)
+            new_user_data["referral_owner_rewarded"] = True
+        else:
+            reward_days = int(referral_code_doc.get("reward_days") or 90)
+            new_user_data["free_access_until"] = now + timedelta(days=reward_days)
+            # Nagroda +30 dni (1 miesiąc) dla właściciela kodu zostanie naliczona w verify-email-code,
+            # gdy nowe konto stanie się w pełni AKTYWNE w systemie!
+            new_user_data["pending_referral_reward_code"] = code_str
+            new_user_data["referral_owner_rewarded"] = False
 
     result = await db.users.insert_one(new_user_data)
     user_id = str(result.inserted_id)
     
-    # Aktualizacja właściciela kodu i samego kodu
+    # Zapisz użycie kodu w db.referral_codes (nagroda dla właściciela wpadnie po aktywacji konta)
     if referral_code_doc:
-        owner = await db.users.find_one({"_id": referral_code_doc["owner_id"]})
-        if owner:
-            owner_free_until = owner.get("free_access_until")
-            if not owner_free_until or owner_free_until < now:
-                new_owner_date = now + timedelta(days=30)
-            else:
-                new_owner_date = owner_free_until + timedelta(days=30)
-                
-            await db.users.update_one(
-                {"_id": owner["_id"]},
-                {"$set": {"free_access_until": new_owner_date}}
-            )
-            
         await db.referral_codes.update_one(
             {"_id": referral_code_doc["_id"]},
             {

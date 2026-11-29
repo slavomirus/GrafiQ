@@ -143,6 +143,9 @@ async def get_current_active_user(
             })
 
         if franchisee:
+            if franchisee.get("is_lifetime_free"):
+                return current_user
+
             free_access_until = franchisee.get("free_access_until")
             subscription_valid_until = franchisee.get("subscription_valid_until")
             is_premium = franchisee.get("is_subscription_active", False) or franchisee.get("isPremium", False)

@@ -417,6 +417,8 @@ class UserCreateFranchisee(UserBase):
     building_number: str
     phone: Optional[str] = None
     referral_code: Optional[str] = None
+    planned_stores_count: Optional[int] = Field(default=1, ge=1, le=5)
+    selected_plan: Optional[str] = None
     acceptEula: bool
     acceptRodo: bool
     acceptDpa: bool = True
@@ -467,6 +469,9 @@ class UserResponse(UserBase):
     ### GOD MODE ###
     is_subscription_active: Optional[bool] = True
     subscription_plan: Optional[str] = "unlimited_free_trial"
+    is_lifetime_free: Optional[bool] = False
+    planned_stores_count: Optional[int] = 1
+    selected_plan: Optional[str] = None
 
     class Config(MongoConfig):
         pass
@@ -888,13 +893,31 @@ class ShiftCreate(BaseModel):
 
 class ReferralCodeResponse(BaseModel):
     code: str
-    owner_id: PyObjectId
+    owner_id: Optional[PyObjectId] = None
     uses_left: int
     max_uses: int
+    reward_type: Optional[str] = "referral"
+    reward_days: Optional[int] = 90
+    active_referrals_count: Optional[int] = 0
     free_access_until: Optional[datetime] = None
 
     class Config(MongoConfig):
         pass
+
+
+class PromoCodeCreateRequest(BaseModel):
+    code: Optional[str] = None
+    reward_type: str = Field(default="lifetime", description="'lifetime' (darmowy na zawsze) lub 'referral' / 'custom_days'")
+    reward_days: Optional[int] = Field(default=90, ge=1)
+    max_uses: int = Field(default=10, ge=1, le=10000)
+
+
+class PromoCodeValidationResponse(BaseModel):
+    valid: bool
+    code: str
+    reward_type: Optional[str] = None
+    reward_days: Optional[int] = None
+    message: str
 
 
 # ====================================================================

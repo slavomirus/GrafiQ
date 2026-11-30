@@ -197,6 +197,7 @@ async def get_current_admin_user(current_user: dict = Depends(get_current_active
 
 # --- ZALEŻNOŚCI DLA PDF I POBIERANIA PLIKÓW (Query Param + Header Auth) ---
 async def get_current_user_query(
+    request: Request,
     token: Optional[str] = Query(None),
     authorization: Optional[str] = Header(None),
     x_franchise_code: Optional[str] = Header(None, alias="X-Franchise-Code"),
@@ -226,10 +227,11 @@ async def get_current_user_query(
     user = await get_current_user(token=token_to_use, x_franchise_code=effective_franchise, db=db)
     
     # 2. Sprawdź czy aktywny
-    return await get_current_active_user(current_user=user, db=db)
+    return await get_current_active_user(request=request, current_user=user, db=db)
 
 
 async def get_current_admin_user_query(
+    request: Request,
     token: Optional[str] = Query(None),
     authorization: Optional[str] = Header(None),
     x_franchise_code: Optional[str] = Header(None, alias="X-Franchise-Code"),
@@ -240,6 +242,7 @@ async def get_current_admin_user_query(
     Wymaga uprawnień administratora lub franczyzobiorcy z obsługą tokenu z Header lub Query Param.
     """
     user = await get_current_user_query(
+        request=request,
         token=token,
         authorization=authorization,
         x_franchise_code=x_franchise_code,

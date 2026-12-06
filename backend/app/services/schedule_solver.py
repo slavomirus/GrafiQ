@@ -169,11 +169,13 @@ class ScheduleOptimizerEngine:
         self.emp_leave_days_count: Dict[str, int] = {}
         self.emp_leave_minutes: Dict[str, int] = {}
         self.emp_nominal_minutes: Dict[str, int] = {}
+        self.emp_boundary_map: Dict[str, Dict[date, List[Tuple[Optional[SolverShiftType], int, int]]]] = {}
 
         self.max_single_shift_minutes: int = max(
             (spec.duration_min for spec in self.day_shifts.values()),
             default=510,
         )
+        self._prepare_boundary_shifts()
         self._prepare_employee_hour_targets()
 
     @staticmethod
@@ -330,6 +332,21 @@ class ScheduleOptimizerEngine:
                 )
         return specs
 
+    def _prepare_boundary_shifts(self) -> None:
+        """Indeksuje zmiany spoza generowanego okresu (np. z pierwszych 2 tygodni miesiąca lub końca poprz. miesiąca)."""
+        period_dates = set(self.days)
+        for emp in self.request.employees:
+            b_dict: Dict[date, List[Tuple[Optional[SolverShiftType], int, int]]] = {}
+            for b_slot in getattr(emp, "boundary_shifts", None) or []:
+                if b_slot.date in period_dates:
+                    continue
+                s_min = time_str_to_minutes(b_slot.start_time)
+                e_min = time_str_to_minutes(b_slot.end_time)
+                if e_min <= s_min:
+                    e_min += 1440
+                b_dict.setdefault(b_slot.date, []).append((b_slot.shift_type, s_min, e_min))
+            self.emp_boundary_map[emp.id] = b_dict
+
     def _prepare_employee_hour_targets(self) -> None:
         period_dates = set(self.days)
         for emp in self.request.employees:
@@ -417,6 +434,22 @@ class ScheduleOptimizerEngine:
             # Sprawdzenie przecięcia przedziałów [u_start, u_end) oraz [spec.start_min, spec.end_min)
             if max(u_start, spec.start_min) < min(u_end, spec.end_min):
                 return False
+
+        # Twarde ograniczenie ciągłości 11h odpoczynku dobowego na styku z sąsiednim grafikiem
+        b_map = self.emp_boundary_map.get(emp.id)
+        if b_map:
+            enforce_kp = (emp.contract_type == SolverContractType.UOP) or self.request.enforce_kp_for_uz
+            if enforce_kp:
+                if d_idx == 0:
+                    prev_day = d - timedelta(days=1)
+                    for _, _, prev_end_min in b_map.get(prev_day, []):
+                        if (1440 + spec.start_min) - prev_end_min < 11 * 60:
+                            return False
+                if d_idx == len(self.days) - 1:
+                    next_day = d + timedelta(days=1)
+                    for _, next_start_min, _ in b_map.get(next_day, []):
+                        if (1440 + next_start_min) - spec.end_min < 11 * 60:
+                            return False
 
         return True
 
@@ -677,6 +710,32 @@ class ScheduleOptimizerEngine:
             if not enforce_kp:
                 continue
 
+            b_map = self.emp_boundary_map.get(emp.id, {})
+
+            # 5a-boundary: Doba pracownicza na styku z poprzednim / kolejnym okresem (11h jest już twardo w is_employee_available_for_shift)
+            if num_days >= 1 and b_map:
+                prev_day = self.days[0] - timedelta(days=1)
+                for b_type, b_start_min, b_end_min in b_map.get(prev_day, []):
+                    for s2 in self.ALL_SHIFTS:
+                        spec2 = self.day_shifts[(0, s2)]
+                        rest_minutes = (1440 + spec2.start_min) - b_end_min
+                        if rest_minutes >= 11 * 60 and (b_type is None or s2 != b_type) and (spec2.start_min < b_start_min):
+                            if not relax_constraints:
+                                model.Add(shift_vars[(e_idx, 0, s2)] == 0)
+                            else:
+                                kp_soft_penalty_terms.append(shift_vars[(e_idx, 0, s2)] * (-35 * SCALE))
+
+                next_day = self.days[-1] + timedelta(days=1)
+                for b_type, b_start_min, _ in b_map.get(next_day, []):
+                    for s1 in self.ALL_SHIFTS:
+                        spec1 = self.day_shifts[(num_days - 1, s1)]
+                        rest_minutes = (1440 + b_start_min) - spec1.end_min
+                        if rest_minutes >= 11 * 60 and (b_type is None or s1 != b_type) and (b_start_min < spec1.start_min):
+                            if not relax_constraints:
+                                model.Add(shift_vars[(e_idx, num_days - 1, s1)] == 0)
+                            else:
+                                kp_soft_penalty_terms.append(shift_vars[(e_idx, num_days - 1, s1)] * (-35 * SCALE))
+
             # 5a. 11-godzinny odpoczynek dobowy (Art. 132 KP) i zakaz naruszania doby pracowniczej (Art. 128 KP)
             for d_idx in range(num_days - 1):
                 for s1 in self.ALL_SHIFTS:
@@ -723,12 +782,57 @@ class ScheduleOptimizerEngine:
                         )
                         kp_soft_penalty_terms.append(consec_slack * (-25000 * SCALE))
 
+            # 5b-boundary: Ciągłość max 5 dni z rzędu na styku z poprzednim / kolejnym okresem
+            if b_map and num_days >= 1:
+                for w_start in range(-5, num_days):
+                    has_inside = any(0 <= w_start + k < num_days for k in range(6))
+                    has_outside = any(not (0 <= w_start + k < num_days) for k in range(6))
+                    if not (has_inside and has_outside):
+                        continue
+                    fixed_worked = sum(
+                        1
+                        for k in range(6)
+                        if not (0 <= w_start + k < num_days)
+                        and (self.start_date + timedelta(days=w_start + k)) in b_map
+                    )
+                    if fixed_worked == 0:
+                        continue
+                    curr_vars = [
+                        worked_day_vars[(e_idx, w_start + k)]
+                        for k in range(6)
+                        if 0 <= w_start + k < num_days
+                    ]
+                    if fixed_worked + len(curr_vars) <= 5:
+                        continue
+                    if not relax_constraints:
+                        model.Add(fixed_worked + sum(curr_vars) <= 5)
+                    else:
+                        b_c_slack = model.NewIntVar(0, 1, f"b_consec_slack_e{e_idx}_w{w_start + 5}")
+                        model.Add(fixed_worked + sum(curr_vars) - b_c_slack <= 5)
+                        kp_soft_penalty_terms.append(b_c_slack * (-25000 * SCALE))
+
             # 5c. 35-godzinny nieprzerwany odpoczynek tygodniowy (Art. 133 KP)
             if emp.contract_type == SolverContractType.UOP:
                 rest35_day_vars: List[cp_model.IntVar] = []
                 for d_idx in range(num_days):
                     r35 = model.NewBoolVar(f"rest35_e{e_idx}_d{d_idx}")
                     model.Add(r35 <= 1 - worked_day_vars[(e_idx, d_idx)])
+
+                    if d_idx == 0 and num_days >= 2 and b_map:
+                        prev_day = self.days[0] - timedelta(days=1)
+                        for _, _, prev_end_min in b_map.get(prev_day, []):
+                            for s2 in self.ALL_SHIFTS:
+                                spec2 = self.day_shifts[(1, s2)]
+                                if (2 * 1440 + spec2.start_min) - prev_end_min < 35 * 60:
+                                    model.Add(r35 + shift_vars[(e_idx, 1, s2)] <= 1)
+
+                    if d_idx == num_days - 1 and num_days >= 2 and b_map:
+                        next_day = self.days[-1] + timedelta(days=1)
+                        for _, next_start_min, _ in b_map.get(next_day, []):
+                            for s1 in self.ALL_SHIFTS:
+                                spec1 = self.day_shifts[(num_days - 2, s1)]
+                                if (2 * 1440 + next_start_min) - spec1.end_min < 35 * 60:
+                                    model.Add(r35 + shift_vars[(e_idx, num_days - 2, s1)] <= 1)
 
                     if 0 < d_idx < num_days - 1:
                         for s1 in self.ALL_SHIFTS:
@@ -760,6 +864,25 @@ class ScheduleOptimizerEngine:
                             w35_slack = model.NewIntVar(0, 1, f"w35_slack_e{e_idx}_w{w_start}")
                             model.Add(sum(rest35_day_vars[w_start : w_start + 7]) + w35_slack >= 1)
                             kp_soft_penalty_terms.append(w35_slack * (-25000 * SCALE))
+
+                # 5c-boundary: Jeśli pracownik pracował nieprzerwanie przez k dni tuż przed start_date,
+                # w pierwszych (7 - k) dniach nowego okresu musi dostać min. 35h odpoczynku tygodniowego
+                if b_map and num_days >= 1:
+                    for w_start in range(-6, 0):
+                        if 7 + w_start > num_days:
+                            continue
+                        all_prev_worked = all(
+                            (self.start_date + timedelta(days=o)) in b_map
+                            for o in range(w_start, 0)
+                        )
+                        if all_prev_worked:
+                            rem_slice = rest35_day_vars[0 : 7 + w_start]
+                            if not relax_constraints:
+                                model.Add(sum(rem_slice) >= 1)
+                            else:
+                                bw35_slack = model.NewIntVar(0, 1, f"bw35_slack_e{e_idx}_w{w_start + 6}")
+                                model.Add(sum(rem_slice) + bw35_slack >= 1)
+                                kp_soft_penalty_terms.append(bw35_slack * (-25000 * SCALE))
 
         # 4. Twarde ograniczenie 6: Bilans godzin miesięcznych (UoP oraz UZ) + Funkcja Celu Waga 100
         actual_minutes_vars: Dict[int, cp_model.IntVar] = {}
@@ -1013,8 +1136,14 @@ class ScheduleOptimizerEngine:
             model.Add(weekend_spread == max_w - min_w)
             objective_terms.append(weekend_spread * (-WEIGHT_WEEKEND_FAIRNESS * SCALE))
 
-        # 4. Waga 20: Stabilność rytmu dobowego (premia za bloki takich samych zmian w kolejnych dniach)
-        for e_idx in range(len(employees)):
+        # 4. Waga 20: Stabilność rytmu dobowego (premia za bloki takich samych zmian w kolejnych dniach + styk okresów)
+        for e_idx, emp in enumerate(employees):
+            b_map = self.emp_boundary_map.get(emp.id, {})
+            if num_days >= 1 and b_map:
+                prev_day = self.days[0] - timedelta(days=1)
+                for b_type, _, _ in b_map.get(prev_day, []):
+                    if b_type in self.ALL_SHIFTS:
+                        objective_terms.append(shift_vars[(e_idx, 0, b_type)] * (WEIGHT_RHYTHM_STABILITY * SCALE))
             for d_idx in range(num_days - 1):
                 for s_type in self.ALL_SHIFTS:
                     same_shift = model.NewBoolVar(f"same_shift_e{e_idx}_d{d_idx}_{s_type.value}")

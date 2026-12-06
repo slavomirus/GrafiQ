@@ -298,23 +298,41 @@ def validate_labor_laws(schedule_data: dict, user_map: dict = None):
                 current_end_dt += timedelta(days=1)
 
             for emp in shift_details.get("employees", []):
-                emp_id = emp.get("id")
+                emp_id = emp.get("id") if isinstance(emp, dict) else emp
                 emp_id_str = str(emp_id) if emp_id else ""
 
-                if emp_id in user_map:
+                emp_s_str = (emp.get("start_time") if isinstance(emp, dict) else None) or start_str
+                emp_e_str = (emp.get("end_time") if isinstance(emp, dict) else None) or end_str
+                try:
+                    emp_s_t = datetime.strptime(str(emp_s_str)[:5], "%H:%M").time()
+                except ValueError:
+                    emp_s_t = start_t
+                try:
+                    emp_e_t = datetime.strptime(str(emp_e_str)[:5], "%H:%M").time()
+                except ValueError:
+                    emp_e_t = end_t
+
+                emp_start_dt = datetime.combine(current_date, emp_s_t)
+                emp_end_dt = datetime.combine(current_date, emp_e_t)
+                if emp_end_dt <= emp_start_dt:
+                    emp_end_dt += timedelta(days=1)
+
+                if emp_id_str in user_map:
                     u_info = user_map[emp_id_str]
                     emp_name = f"{u_info.get('first_name', '')} {u_info.get('last_name', '')}".strip()
-                else:
+                elif isinstance(emp, dict):
                     emp_name = f"{emp.get('first_name', '')} {emp.get('last_name', '')}".strip()
+                else:
+                    emp_name = ""
 
                 if not emp_name:
                     emp_name = f"Pracownik ({emp_id})"
 
                 if emp_id:
-                    employee_shifts[emp_id].append({
+                    employee_shifts[emp_id_str].append({
                         "name": emp_name,
-                        "start": current_start_dt,
-                        "end": current_end_dt
+                        "start": emp_start_dt,
+                        "end": emp_end_dt
                     })
 
     for emp_id, shifts in employee_shifts.items():
@@ -561,37 +579,85 @@ async def publish_schedule_draft(db: motor.motor_asyncio.AsyncIOMotorDatabase, d
     users_list = await users_cursor.to_list(length=None)
     user_map = {str(u["_id"]): u for u in users_list}
 
-    # NOWA WALIDACJA: Prawo Pracy
-    validate_labor_laws(draft, user_map)
+    def _to_date(val) -> Optional[date]:
+        if isinstance(val, datetime):
+            return val.date()
+        if isinstance(val, date):
+            return val
+        if isinstance(val, str):
+            try:
+                return datetime.fromisoformat(val.replace("Z", "")).date()
+            except Exception:
+                try:
+                    return date.fromisoformat(val[:10])
+                except Exception:
+                    return None
+        return None
 
-    start_date = draft["start_date"] if isinstance(draft["start_date"], datetime) else datetime.fromisoformat(draft["start_date"])
-    end_date = draft["end_date"] if isinstance(draft["end_date"], datetime) else datetime.fromisoformat(draft["end_date"])
-    
+    s_date_obj = _to_date(draft.get("start_date"))
+    e_date_obj = _to_date(draft.get("end_date"))
+    if not s_date_obj or not e_date_obj:
+        raise HTTPException(status_code=400, detail="Nieprawidłowy zakres dat wersji roboczej.")
+
+    start_date = datetime.combine(s_date_obj, time.min)
+    end_date = datetime.combine(e_date_obj, time.min)
+    end_date_inclusive = datetime.combine(e_date_obj, time.max)
+
+    # NOWA WALIDACJA: Prawo Pracy (wraz z dniem sąsiednim na styku okresów)
+    seam_prev_str = (s_date_obj - timedelta(days=1)).isoformat()
+    seam_next_str = (e_date_obj + timedelta(days=1)).isoformat()
+    seam_check_sched = dict(draft.get("schedule", {}))
+    adj_docs = await db.schedules.find({
+        "franchise_code": franchise_code,
+        "$or": [
+            {f"schedule.{seam_prev_str}": {"$exists": True}},
+            {f"schedule.{seam_next_str}": {"$exists": True}},
+        ]
+    }).to_list(length=None)
+    for adj in adj_docs:
+        adj_s = adj.get("schedule", {})
+        if isinstance(adj_s, dict):
+            if seam_prev_str in adj_s and seam_prev_str not in seam_check_sched:
+                seam_check_sched[seam_prev_str] = adj_s[seam_prev_str]
+            if seam_next_str in adj_s and seam_next_str not in seam_check_sched:
+                seam_check_sched[seam_next_str] = adj_s[seam_next_str]
+    apply_shift_times({"schedule": seam_check_sched}, store_settings, holidays_map)
+    validate_labor_laws({"schedule": seam_check_sched}, user_map)
+
     published_at = datetime.utcnow()
     published_by = current_user.get("email")
 
-    await db.schedule.delete_many({"franchise_code": franchise_code, "date": {"$gte": start_date, "$lte": end_date}})
+    await db.schedule.delete_many({
+        "franchise_code": franchise_code,
+        "date": {"$gte": start_date, "$lte": end_date_inclusive}
+    })
 
     flat_shifts_to_insert = []
     for date_str, shifts in draft.get("schedule", {}).items():
-        if "is_closed" in shifts: continue
-        
+        if not isinstance(shifts, dict) or "is_closed" in shifts:
+            continue
+
         current_date = datetime.strptime(date_str, "%Y-%m-%d")
         for shift_name, shift_details in shifts.items():
-            if not isinstance(shift_details, dict):
+            if not isinstance(shift_details, dict) or shift_name == "vacations":
                 continue
 
             for employee in shift_details.get("employees", []):
                 try:
+                    emp_id_raw = employee.get("id") if isinstance(employee, dict) else employee
+                    if not emp_id_raw:
+                        continue
+                    emp_uid = ObjectId(emp_id_raw) if ObjectId.is_valid(str(emp_id_raw)) else str(emp_id_raw)
                     emp_s_time = (employee.get("start_time") if isinstance(employee, dict) else None) or shift_details.get("start_time", "00:00")
                     emp_e_time = (employee.get("end_time") if isinstance(employee, dict) else None) or shift_details.get("end_time", "00:00")
                     flat_shifts_to_insert.append({
                         "franchise_code": franchise_code,
-                        "user_id": ObjectId(employee["id"]),
+                        "user_id": emp_uid,
                         "date": current_date,
                         "shift_name": shift_name,
-                        "start_time": emp_s_time,
-                        "end_time": emp_e_time,
+                        "shift_type": shift_name,
+                        "start_time": str(emp_s_time)[:5],
+                        "end_time": str(emp_e_time)[:5],
                         "published_at": published_at,
                         "published_by": published_by
                     })
@@ -601,29 +667,116 @@ async def publish_schedule_draft(db: motor.motor_asyncio.AsyncIOMotorDatabase, d
     if flat_shifts_to_insert:
         await db.schedule.insert_many(flat_shifts_to_insert)
 
-    nested_schedule_doc = {
+    draft_sched_map = draft.get("schedule", {}) or {}
+    new_date_keys = set(draft_sched_map.keys())
+
+    # Oczyść ewentualne pokrywające się dni w grafikach wykraczających poza bieżący miesiąc (np. tygodniowych na przełomie miesięcy)
+    overlapping_docs = await db.schedules.find({
         "franchise_code": franchise_code,
-        "start_date": start_date,
-        "end_date": end_date,
-        "schedule": draft["schedule"],
-        "is_published": True,
-        "published_at": published_at,
-        "published_by": published_by,
-        "status": "published",
-        "created_at": published_at
-    }
-    update_res = await db.schedules.update_one(
-        {"franchise_code": franchise_code, "start_date": start_date, "end_date": end_date},
-        {"$set": nested_schedule_doc},
-        upsert=True
-    )
-    published_id = update_res.upserted_id
+        "start_date": {"$lte": end_date_inclusive},
+        "end_date": {"$gte": start_date},
+    }).to_list(length=None)
+
+    same_month_mode = (s_date_obj.year == e_date_obj.year and s_date_obj.month == e_date_obj.month)
+    m_first_d = date(s_date_obj.year, s_date_obj.month, 1)
+    _, m_last_num = calendar.monthrange(s_date_obj.year, s_date_obj.month)
+    m_last_d = date(s_date_obj.year, s_date_obj.month, m_last_num)
+
+    for ov_doc in overlapping_docs:
+        ov_s = _to_date(ov_doc.get("start_date"))
+        ov_e = _to_date(ov_doc.get("end_date"))
+        if same_month_mode and ov_s and ov_e and m_first_d <= ov_s and ov_e <= m_last_d:
+            # Zostanie scalony poniżej w jeden spójny grafik miesięczny
+            continue
+        ov_map = ov_doc.get("schedule", {})
+        if isinstance(ov_map, dict):
+            cleaned_map = {k: v for k, v in ov_map.items() if k not in new_date_keys}
+            if not cleaned_map:
+                await db.schedules.delete_one({"_id": ov_doc["_id"]})
+            elif len(cleaned_map) != len(ov_map):
+                rem_dates = sorted(d for d in (_to_date(k) for k in cleaned_map.keys()) if d is not None)
+                await db.schedules.update_one(
+                    {"_id": ov_doc["_id"]},
+                    {
+                        "$set": {
+                            "schedule": cleaned_map,
+                            "start_date": datetime.combine(rem_dates[0], time.min),
+                            "end_date": datetime.combine(rem_dates[-1], time.min),
+                        }
+                    },
+                )
+
+    published_id = None
+    if same_month_mode:
+        m_start_dt = datetime.combine(m_first_d, time.min)
+        m_end_dt = datetime.combine(m_last_d, time.max)
+        same_month_docs = await db.schedules.find({
+            "franchise_code": franchise_code,
+            "start_date": {"$gte": m_start_dt, "$lte": m_end_dt},
+            "end_date": {"$gte": m_start_dt, "$lte": m_end_dt},
+        }).sort("start_date", 1).to_list(length=None)
+
+        if same_month_docs:
+            merged_sched_map: Dict[str, Any] = {}
+            min_d = s_date_obj
+            max_d = e_date_obj
+            for sm_doc in same_month_docs:
+                sm_s = _to_date(sm_doc.get("start_date"))
+                sm_e = _to_date(sm_doc.get("end_date"))
+                if sm_s and sm_s < min_d:
+                    min_d = sm_s
+                if sm_e and sm_e > max_d:
+                    max_d = sm_e
+                if isinstance(sm_doc.get("schedule"), dict):
+                    merged_sched_map.update(sm_doc["schedule"])
+            merged_sched_map.update(draft_sched_map)
+            sorted_merged_map = dict(sorted(merged_sched_map.items(), key=lambda kv: kv[0]))
+
+            primary_id = same_month_docs[0]["_id"]
+            await db.schedules.update_one(
+                {"_id": primary_id},
+                {
+                    "$set": {
+                        "franchise_code": franchise_code,
+                        "start_date": datetime.combine(min_d, time.min),
+                        "end_date": datetime.combine(max_d, time.min),
+                        "schedule": sorted_merged_map,
+                        "is_published": True,
+                        "published_at": published_at,
+                        "published_by": published_by,
+                        "status": "published",
+                    }
+                },
+            )
+            extra_ids = [d["_id"] for d in same_month_docs[1:]]
+            if extra_ids:
+                await db.schedules.delete_many({"_id": {"$in": extra_ids}})
+            published_id = primary_id
+
     if not published_id:
-        published_doc = await db.schedules.find_one(
+        nested_schedule_doc = {
+            "franchise_code": franchise_code,
+            "start_date": start_date,
+            "end_date": end_date,
+            "schedule": draft_sched_map,
+            "is_published": True,
+            "published_at": published_at,
+            "published_by": published_by,
+            "status": "published",
+            "created_at": published_at
+        }
+        update_res = await db.schedules.update_one(
             {"franchise_code": franchise_code, "start_date": start_date, "end_date": end_date},
-            {"_id": 1}
+            {"$set": nested_schedule_doc},
+            upsert=True
         )
-        published_id = published_doc["_id"] if published_doc else None
+        published_id = update_res.upserted_id
+        if not published_id:
+            published_doc = await db.schedules.find_one(
+                {"franchise_code": franchise_code, "start_date": start_date, "end_date": end_date},
+                {"_id": 1}
+            )
+            published_id = published_doc["_id"] if published_doc else None
 
     await db.schedule_drafts.delete_one({"_id": draft_object_id})
     return {

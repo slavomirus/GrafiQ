@@ -1035,18 +1035,47 @@ class UnavailabilitySlot(BaseModel):
         return s[:5] if s else None
 
 
+class BoundaryShiftSlot(BaseModel):
+    date: DateType
+    shift_type: Optional[SolverShiftType] = Field(default=None, description="Typ zmiany na styku okresów (opcjonalny)")
+    start_time: str = Field(..., description="Godzina rozpoczęcia zmiany HH:MM")
+    end_time: str = Field(..., description="Godzina zakończenia zmiany HH:MM")
+
+    @field_validator("shift_type", mode="before")
+    @classmethod
+    def normalize_optional_shift_type(cls, v: Any) -> Optional[SolverShiftType]:
+        if v is None or v == "":
+            return None
+        try:
+            return ShiftConfig.normalize_shift_type(v)
+        except ValueError:
+            return None
+
+    @field_validator("start_time", "end_time", mode="before")
+    @classmethod
+    def normalize_boundary_time(cls, v: Any) -> str:
+        if isinstance(v, time):
+            return v.strftime("%H:%M")
+        s = str(v).strip()
+        return s[:5] if len(s) >= 5 else s
+
+
 class EmployeeInput(BaseModel):
     id: str
     first_name: str = ""
     last_name: str = ""
     contract_type: SolverContractType = SolverContractType.UOP
     fte: Optional[float] = Field(default=1.0, ge=0.0, le=1.0, description="Wymiar etatu dla UoP (np. 1.0, 0.75, 0.5, 0.25)")
-    target_hours: Optional[float] = Field(default=None, ge=0.0, description="Cel godzinowy w miesiącu (dla UoP wyliczany automatycznie jeśli None)")
+    target_hours: Optional[float] = Field(default=None, ge=0.0, description="Cel godzinowy w miesiącu lub wybranym podokresie (dla UoP wyliczany automatycznie jeśli None)")
     min_hours: Optional[float] = Field(default=None, ge=0.0, description="Minimalny limit godzin dla UZ")
-    max_hours: Optional[float] = Field(default=None, ge=0.0, description="Maksymalny limit godzin dla UZ")
+    max_hours: Optional[float] = Field(default=None, ge=0.0, description="Maksymalny limit godzin")
     role_permissions: RolePermission = RolePermission.KASA_I_SKLEP
     leaves: List[date] = Field(default_factory=list, description="Daty urlopów i zwolnień L4")
     unavailability: List[UnavailabilitySlot] = Field(default_factory=list, description="Dni lub przedziały godzinowe braku dyspozycyjności")
+    boundary_shifts: List[BoundaryShiftSlot] = Field(
+        default_factory=list,
+        description="Zmiany z sąsiednich dni spoza generowanego okresu (np. 6 dni przed start_date lub po end_date) dla zachowania ciągłości KP"
+    )
     preferences: ShiftPreference = ShiftPreference.NO_PREFERENCE
     preferred_shifts: List[SolverShiftType] = Field(
         default_factory=list,

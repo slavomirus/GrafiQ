@@ -56,11 +56,13 @@ class Employee:
     unavailabilities: List[TimeRange] = field(default_factory=list)
     requested_shifts: Dict[date, str] = field(default_factory=dict)
     requested_shift_hours: Dict[date, Tuple[str, str]] = field(default_factory=dict)
-    preferences: Dict[str, Any] = field(default_factory=dict) 
-    
+    preferences: Dict[str, Any] = field(default_factory=dict)
+    boundary_shifts: List[schemas.BoundaryShiftSlot] = field(default_factory=list)
+
     # Stan wewnętrzny algorytmu (Solver State)
     assigned_shifts: List[ShiftDemand] = field(default_factory=list)
     target_hours: float = 0.0
+    max_hours_override: Optional[float] = None
     worked_hours: float = 0.0
 
     @property
@@ -109,6 +111,9 @@ class ScheduleGenerator:
         self.employees: List[Employee] = []
         self.demands: List[ShiftDemand] = []
         self.logs: List[str] = []
+        self.scheduled_dates_outside: Set[date] = set()
+        self.outside_emp_shifts: Dict[str, List[Tuple[date, str, str, str, float]]] = defaultdict(list)
+        self.preserved_draft_schedule_days: Dict[str, Any] = {}
 
     def _parse_date_safe(self, d_val) -> Optional[date]:
         if isinstance(d_val, datetime): return d_val.date()
@@ -143,13 +148,24 @@ class ScheduleGenerator:
         start_date_str = start_date.strftime("%Y-%m-%d")
         end_date_str = end_date.strftime("%Y-%m-%d")
 
-        # Pobieranie urlopów z odpornością na typy ObjectId/str oraz formaty dat
+        # Zakres pełnych miesięcy obejmujących generowany okres + 6 dni bufora na styku (dla ciągłości KP i bilansu miesiąca)
+        m_first = date(start_date.year, start_date.month, 1)
+        _, end_m_days = calendar.monthrange(end_date.year, end_date.month)
+        m_last = date(end_date.year, end_date.month, end_m_days)
+        ext_start = min(m_first, start_date - timedelta(days=6))
+        ext_end = max(m_last, end_date + timedelta(days=6))
+        ext_start_dt = datetime.combine(ext_start, time.min)
+        ext_end_dt = datetime.combine(ext_end, time.max)
+        ext_start_str = ext_start.strftime("%Y-%m-%d")
+        ext_end_str = ext_end.strftime("%Y-%m-%d")
+
+        # Pobieranie urlopów z całego zakresu miesięcznego (z odpornością na typy ObjectId/str oraz formaty dat)
         self.db_vacations = await self.db.vacations.find({
             "user_id": {"$in": all_emp_identifiers},
             "status": {"$in": ["approved", "APPROVED", models.VacationStatus.APPROVED.value]},
             "$or": [
-                {"start_date": {"$lte": end_datetime}, "end_date": {"$gte": start_datetime}},
-                {"start_date": {"$lte": end_date_str}, "end_date": {"$gte": start_date_str}}
+                {"start_date": {"$lte": ext_end_dt}, "end_date": {"$gte": ext_start_dt}},
+                {"start_date": {"$lte": ext_end_str}, "end_date": {"$gte": ext_start_str}}
             ]
         }).to_list(length=None)
 
@@ -161,8 +177,8 @@ class ScheduleGenerator:
                     db_leaves = await coll.find({
                         "user_id": {"$in": all_emp_identifiers},
                         "$or": [
-                            {"start_date": {"$lte": end_datetime}, "end_date": {"$gte": start_datetime}},
-                            {"start_date": {"$lte": end_date_str}, "end_date": {"$gte": start_date_str}}
+                            {"start_date": {"$lte": ext_end_dt}, "end_date": {"$gte": ext_start_dt}},
+                            {"start_date": {"$lte": ext_end_str}, "end_date": {"$gte": ext_start_str}}
                         ]
                     }).to_list(length=None)
                     self.db_vacations.extend(db_leaves)
@@ -178,12 +194,132 @@ class ScheduleGenerator:
             ]
         }).to_list(length=None)
 
-        prev_date = start_date - timedelta(days=1)
-        # Próbujemy pobrać grafik z poprzedniego miesiąca/tygodnia, by sprawdzić przerwę dobową na styku grafików
-        self.db_prev_schedule = await self.db.schedules.find_one({
+        # Pobieranie istniejących grafików opublikowanych (oraz ewentualnego nieopublikowanego draftu z tego samego miesiąca)
+        # w celu wyliczenia pozostałych godzin w miesiącu oraz zachowania ciągłości 11h / 35h / 5 dni na styku okresów
+        self.scheduled_dates_outside = set()
+        self.outside_emp_shifts = defaultdict(list)
+        self.preserved_draft_schedule_days = {}
+
+        day_emp_records: Dict[date, Dict[str, Tuple[str, str, str, float]]] = defaultdict(dict)
+
+        def _shift_hours_len(s_hhmm: str, e_hhmm: str) -> float:
+            st_t = self._parse_time(s_hhmm)
+            et_t = self._parse_time(e_hhmm)
+            base_d = date(2000, 1, 1)
+            s_d = datetime.combine(base_d, st_t)
+            e_d = datetime.combine(base_d, et_t)
+            if e_d <= s_d:
+                e_d += timedelta(days=1)
+            return round((e_d - s_d).total_seconds() / 3600.0, 2)
+
+        def _extract_nested_schedule_doc(sched_map: Dict[str, Any], mark_scheduled: bool = True):
+            if not isinstance(sched_map, dict):
+                return
+            for d_key, day_data in sched_map.items():
+                d_obj = self._parse_date_safe(d_key)
+                if not d_obj or (start_date <= d_obj <= end_date):
+                    continue
+                if not (ext_start <= d_obj <= ext_end):
+                    continue
+                if mark_scheduled:
+                    self.scheduled_dates_outside.add(d_obj)
+                if not isinstance(day_data, dict) or day_data.get("is_closed"):
+                    continue
+                day_emp_records[d_obj].clear()
+                for s_name, s_info in day_data.items():
+                    if s_name not in ("morning", "mid", "middle", "closing", "promo") or not isinstance(s_info, dict):
+                        continue
+                    norm_s = "middle" if s_name == "mid" else s_name
+                    def_s, def_e = resolve_shift_hours(d_obj, norm_s, self.store_settings, self.holidays_map)
+                    grp_s = str(s_info.get("start_time") or def_s)[:5]
+                    grp_e = str(s_info.get("end_time") or def_e)[:5]
+                    for e_item in s_info.get("employees", []) or []:
+                        if isinstance(e_item, dict):
+                            uid = str(e_item.get("id") or e_item.get("_id") or "")
+                            es = str(e_item.get("start_time") or grp_s)[:5]
+                            ee = str(e_item.get("end_time") or grp_e)[:5]
+                        else:
+                            uid = str(e_item)
+                            es, ee = grp_s, grp_e
+                        if not uid or (es == "00:00" and ee == "00:00"):
+                            continue
+                        hrs = _shift_hours_len(es, ee)
+                        if hrs > 0:
+                            day_emp_records[d_obj][uid] = (norm_s, es, ee, hrs)
+
+        # 1) Opublikowane grafiki z db.schedules
+        pub_docs = await self.db.schedules.find({
             "franchise_code": self.franchise_code,
-            f"schedule.{prev_date.isoformat()}": {"$exists": True}
-        })
+            "$or": [
+                {"start_date": {"$lte": ext_end_dt}, "end_date": {"$gte": ext_start_dt}},
+                {"start_date": {"$lte": ext_end_str}, "end_date": {"$gte": ext_start_str}},
+            ]
+        }).sort("start_date", 1).to_list(length=None)
+        for p_doc in pub_docs:
+            p_s = self._parse_date_safe(p_doc.get("start_date"))
+            p_e = self._parse_date_safe(p_doc.get("end_date"))
+            if p_s and p_e:
+                c_d = max(ext_start, p_s)
+                e_d = min(ext_end, p_e)
+                while c_d <= e_d:
+                    if not (start_date <= c_d <= end_date):
+                        self.scheduled_dates_outside.add(c_d)
+                    c_d += timedelta(days=1)
+            _extract_nested_schedule_doc(p_doc.get("schedule", {}), mark_scheduled=True)
+
+        # 2) Płaska kolekcja db.schedule (uwzględnia ewentualne wymiany zmian, L4 i ręczne korekty po publikacji)
+        flat_docs = await self.db.schedule.find({
+            "franchise_code": self.franchise_code,
+            "$or": [
+                {"date": {"$gte": ext_start_dt, "$lte": ext_end_dt}},
+                {"date": {"$gte": ext_start_str, "$lte": ext_end_str}},
+            ]
+        }).to_list(length=None)
+        flat_by_date: Dict[date, List[Dict[str, Any]]] = defaultdict(list)
+        for f_doc in flat_docs:
+            fd = self._parse_date_safe(f_doc.get("date"))
+            if fd and not (start_date <= fd <= end_date) and (ext_start <= fd <= ext_end):
+                flat_by_date[fd].append(f_doc)
+        for fd, f_list in flat_by_date.items():
+            self.scheduled_dates_outside.add(fd)
+            day_emp_records[fd].clear()
+            for f_doc in f_list:
+                uid = str(f_doc.get("user_id") or "")
+                raw_st = str(f_doc.get("shift_type") or f_doc.get("shift_name") or "morning").lower()
+                norm_s = "middle" if raw_st == "mid" else raw_st
+                def_s, def_e = resolve_shift_hours(fd, norm_s, self.store_settings, self.holidays_map)
+                es = str(f_doc.get("start_time") or def_s)[:5]
+                ee = str(f_doc.get("end_time") or def_e)[:5]
+                if not uid or (es == "00:00" and ee == "00:00"):
+                    continue
+                hrs = _shift_hours_len(es, ee)
+                if hrs > 0:
+                    day_emp_records[fd][uid] = (norm_s, es, ee, hrs)
+
+        # 3) Jeśli istnieje nieopublikowany DRAFT z tego samego miesiąca (np. wygenerowano 01-14 bez publikacji,
+        #    a teraz generujemy 15-31), zachowaj tamte niepokrywające się dni wyłącznie wtedy, gdy te dni nie były jeszcze opublikowane!
+        if start_date.year == end_date.year and start_date.month == end_date.month:
+            existing_drafts = await self.db.schedule_drafts.find({"franchise_code": self.franchise_code}).sort("created_at", 1).to_list(length=None)
+            for dr in existing_drafts:
+                dr_sched = dr.get("schedule", {})
+                if not isinstance(dr_sched, dict):
+                    continue
+                kept_for_draft: Dict[str, Any] = {}
+                for d_key, day_val in dr_sched.items():
+                    d_obj = self._parse_date_safe(d_key)
+                    if not d_obj or (start_date <= d_obj <= end_date):
+                        continue
+                    if d_obj.year == start_date.year and d_obj.month == start_date.month:
+                        # Jeśli dany dzień jest już opublikowany w db.schedules, opublikowany grafik ma pierwszeństwo
+                        if d_obj not in self.scheduled_dates_outside:
+                            kept_for_draft[d_key] = day_val
+                if kept_for_draft:
+                    self.preserved_draft_schedule_days.update(kept_for_draft)
+                    _extract_nested_schedule_doc(kept_for_draft, mark_scheduled=True)
+
+        for d_obj, emp_dict in sorted(day_emp_records.items(), key=lambda x: x[0]):
+            for uid, (s_type_norm, es, ee, hrs) in emp_dict.items():
+                self.outside_emp_shifts[uid].append((d_obj, s_type_norm, es, ee, hrs))
 
     def _parse_time(self, t_str: str) -> time:
         if isinstance(t_str, time): return t_str
@@ -224,30 +360,34 @@ class ScheduleGenerator:
             avail_by_user[uid][d].append(a)
 
         prev_assigned_by_user = defaultdict(list)
-        if hasattr(self, 'db_prev_schedule') and self.db_prev_schedule:
-            prev_date = start_date - timedelta(days=1)
-            prev_date_str = prev_date.isoformat()
-            prev_day_data = self.db_prev_schedule.get("schedule", {}).get(prev_date_str, {})
-            
-            for shift_type, shift_info in prev_day_data.items():
-                if shift_type in ["morning", "middle", "closing", "promo"] and isinstance(shift_info, dict):
-                    start_str = shift_info.get("start_time", "")
-                    end_str = shift_info.get("end_time", "")
-                    if not start_str or not end_str: continue
-                    
+        boundary_slots_by_user = defaultdict(list)
+        b_win_before = start_date - timedelta(days=6)
+        b_win_after = end_date + timedelta(days=6)
+        for uid, out_list in self.outside_emp_shifts.items():
+            for (d_obj, s_type_norm, es, ee, _) in out_list:
+                if (b_win_before <= d_obj < start_date) or (end_date < d_obj <= b_win_after):
                     try:
-                        s_dt = datetime.combine(prev_date, self._parse_time(start_str))
-                        e_dt = datetime.combine(prev_date, self._parse_time(end_str))
-                        if e_dt <= s_dt: e_dt += timedelta(days=1)
-                        
-                        for e_data in shift_info.get("employees", []):
-                            uid = str(e_data.get("id"))
-                            prev_assigned_by_user[uid].append(ShiftDemand(
-                                id=f"prev_{shift_type}",
+                        s_dt = datetime.combine(d_obj, self._parse_time(es))
+                        e_dt = datetime.combine(d_obj, self._parse_time(ee))
+                        if e_dt <= s_dt:
+                            e_dt += timedelta(days=1)
+                        prev_assigned_by_user[uid].append(
+                            ShiftDemand(
+                                id=f"prev_{d_obj.isoformat()}_{s_type_norm}",
                                 time_range=TimeRange(s_dt, e_dt),
-                                required_employees=1,
-                                shift_type=shift_type
-                            ))
+                                required_employees=0,
+                                shift_type=s_type_norm,
+                            )
+                        )
+                        solver_b_type = "ZAMKNIECIE" if s_type_norm == "promo" else s_type_norm
+                        boundary_slots_by_user[uid].append(
+                            schemas.BoundaryShiftSlot(
+                                date=d_obj,
+                                shift_type=solver_b_type,
+                                start_time=es,
+                                end_time=ee,
+                            )
+                        )
                     except Exception:
                         pass
 
@@ -292,8 +432,9 @@ class ScheduleGenerator:
             # 1. Unavailabilities z Urlopów (Bezwzględna ochrona)
             emp.unavailabilities.extend(vacations_by_user[emp_id_str])
             
-            # 1a. Zmiany z dnia poprzedzającego wygenerowany grafik (dla 11h break)
+            # 1a. Zmiany z dni sąsiednich spoza generowanego okresu (dla 11h/35h/5 dni ciągłości KP)
             emp.assigned_shifts.extend(prev_assigned_by_user[emp_id_str])
+            emp.boundary_shifts.extend(boundary_slots_by_user[emp_id_str])
             
             # 2. Unavailabilities i Requesty z Dyspozycyjności
             for d, avail_list in avail_by_user[emp_id_str].items():
@@ -584,6 +725,8 @@ class ScheduleGenerator:
 
     def _get_max_hours(self, emp: Employee) -> float:
         """Zwraca maksymalny dopuszczalny wymiar godzin dla pracownika na podstawie ustawień nadgodzin (%)."""
+        if emp.max_hours_override is not None:
+            return round(max(0.0, float(emp.max_hours_override)), 2)
         if emp.target_hours <= 0:
             return 0.0
         if emp.is_uop:
@@ -600,6 +743,138 @@ class ScheduleGenerator:
         else:
             uz_pct = max(0.0, float(uz_pct_raw))
         return round(emp.target_hours * (1.0 + uz_pct / 100.0), 2)
+
+    def _is_day_closed(self, d_obj: date) -> bool:
+        return bool(self.holidays_map.get(d_obj.isoformat(), {}).get("is_closed"))
+
+    def _compute_period_targets_and_caps(
+        self,
+        start_date: date,
+        end_date: date,
+        pl_holidays: Any,
+        all_leave_dates_by_user: Dict[str, Set[date]],
+    ) -> None:
+        """
+        Wylicza docelowe i maksymalne godziny dla każdego pracownika w zadanym okresie [start_date, end_date]:
+        - Dla pełnego miesiąca: 100% normy miesięcznej (identycznie jak dotychczas).
+        - Dla pierwszego etapu miesiąca (np. 01-14, gdy 15-31 nie ma jeszcze grafiku): proporcjonalny ułamek normy.
+        - Dla kolejnego etapu miesiąca (np. 15-31, gdy 01-14 ma już grafik): dokładna pozostała reszta godzin do końca miesiąca
+          (norma_miesiąca - godziny_już_zaplanowane_w_01_14 - urlopy).
+        - Obsługuje również okresy przechodzące przez granicę dwóch miesięcy (np. grafik tygodniowy 29.12 - 04.01).
+        """
+        months_in_period: List[Tuple[int, int]] = []
+        cur_m = (start_date.year, start_date.month)
+        end_m = (end_date.year, end_date.month)
+        while cur_m <= end_m:
+            months_in_period.append(cur_m)
+            if cur_m[1] == 12:
+                cur_m = (cur_m[0] + 1, 1)
+            else:
+                cur_m = (cur_m[0], cur_m[1] + 1)
+
+        uop_pct = max(0.0, float(self.store_settings.get("uop_overtime_percent") or 0))
+        uz_pct_raw = self.store_settings.get("uz_overtime_percent")
+        uz_pct = max(0.0, float(uz_pct_raw)) if uz_pct_raw is not None else 0.0
+
+        for emp in self.employees:
+            emp_all_leaves = all_leave_dates_by_user.get(emp.id, set())
+
+            # Specjalny przypadek franczyzobiorcy bez stałego limitu godzin, który podał konkretne dni dyspozycji
+            if emp.is_franchisee and emp.fte_or_target <= 0:
+                if len(emp.requested_shifts) > 0:
+                    emp.target_hours = round(float(len(emp.requested_shifts)) * 8.5, 2)
+                    emp.max_hours_override = round(emp.target_hours * 1.1, 2)
+                else:
+                    emp.target_hours = 0.0
+                    emp.max_hours_override = 0.0
+                continue
+
+            total_target = 0.0
+            total_max = 0.0
+
+            for (y, m) in months_in_period:
+                m_first = date(y, m, 1)
+                _, m_num_days = calendar.monthrange(y, m)
+                m_last = date(y, m, m_num_days)
+                all_m_days = [m_first + timedelta(days=i) for i in range(m_num_days)]
+
+                in_period = {d for d in all_m_days if start_date <= d <= end_date}
+                sched_other = {
+                    d for d in all_m_days if d not in in_period and d in self.scheduled_dates_outside
+                }
+                unsched_other = {
+                    d for d in all_m_days if d not in in_period and d not in self.scheduled_dates_outside
+                }
+
+                already_worked_h = sum(
+                    hrs
+                    for (d_obj, _, _, _, hrs) in self.outside_emp_shifts.get(emp.id, [])
+                    if d_obj in sched_other
+                )
+
+                avail_in_period = sum(
+                    1 for d in in_period if not self._is_day_closed(d) and d not in emp_all_leaves
+                )
+                avail_in_unsched = sum(
+                    1 for d in unsched_other if not self._is_day_closed(d) and d not in emp_all_leaves
+                )
+
+                if len(unsched_other) == 0:
+                    frac = 1.0 if avail_in_period > 0 else 0.0
+                elif avail_in_period + avail_in_unsched > 0:
+                    frac = avail_in_period / float(avail_in_period + avail_in_unsched)
+                else:
+                    frac = 0.0
+
+                if emp.is_uop:
+                    m_nominal = calculate_uop_hours(y, m, emp.fte_or_target)
+                    m_weekday_leaves = {
+                        d
+                        for d in emp_all_leaves
+                        if m_first <= d <= m_last and d.weekday() < 5 and d not in pl_holidays
+                    }
+                    m_leave_h = len(m_weekday_leaves) * 8.0 * emp.fte_or_target
+                    net_m_target = max(0.0, m_nominal - m_leave_h)
+                    net_m_max = (
+                        net_m_target * (1.0 + uop_pct / 100.0)
+                        if uop_pct > 0
+                        else (net_m_target + 8.5 if net_m_target > 0 else 0.0)
+                    )
+                    rem_target = max(0.0, net_m_target - already_worked_h)
+                    rem_max = max(0.0, net_m_max - already_worked_h)
+                    t_share = rem_target * frac
+                    if len(unsched_other) == 0:
+                        max_share = max(t_share, rem_max)
+                    else:
+                        max_share = min(rem_max, max(rem_max * frac, t_share + 8.5)) if t_share > 0 else 0.0
+                elif emp.is_franchisee:
+                    m_target = emp.fte_or_target
+                    m_max = m_target * 1.1
+                    rem_target = max(0.0, m_target - already_worked_h)
+                    rem_max = max(0.0, m_max - already_worked_h)
+                    t_share = rem_target * frac
+                    max_share = (
+                        max(t_share, rem_max)
+                        if len(unsched_other) == 0
+                        else (min(rem_max, max(rem_max * frac, t_share + 8.5)) if t_share > 0 else 0.0)
+                    )
+                else:
+                    m_target = emp.fte_or_target
+                    m_max = m_target * (1.0 + uz_pct / 100.0)
+                    rem_target = max(0.0, m_target - already_worked_h)
+                    rem_max = max(0.0, m_max - already_worked_h)
+                    t_share = rem_target * frac
+                    if len(unsched_other) == 0:
+                        max_share = max(t_share, rem_max)
+                    else:
+                        extra_buf = 8.5 if uz_pct > 0 else 4.5
+                        max_share = min(rem_max, max(rem_max * frac, t_share + extra_buf)) if t_share > 0 else 0.0
+
+                total_target += t_share
+                total_max += max_share
+
+            emp.target_hours = round(total_target, 2)
+            emp.max_hours_override = round(total_max, 2)
 
     def _assign(self, emp: Employee, shift: ShiftDemand):
         emp.assigned_shifts.append(shift)
@@ -693,43 +968,36 @@ class ScheduleGenerator:
     async def generate(self, start_date: date, end_date: date):
         await self._gather_data(start_date, end_date)
         self._map_to_domain(start_date, end_date)
-        
-        uop_emps = [e for e in self.employees if e.is_uop]
-        other_emps = [e for e in self.employees if not e.is_uop]
 
-        # Wyliczenie Puli (Art. 130 KP) z uwzględnieniem godzin urlopu / L4 dla UOP
+        # Wyliczenie Puli (Art. 130 KP) z uwzględnieniem godzin urlopu / L4 oraz już zaplanowanych części miesiąca
         full_uop_hours = calculate_uop_hours(start_date.year, start_date.month, 1.0)
         pl_holidays = holidays.Poland(years=list({start_date.year, end_date.year}))
         leave_dates_by_user = defaultdict(set)
+        all_leave_dates_by_user = defaultdict(set)
         for v in self.db_vacations:
             d_s = self._parse_date_safe(v.get("start_date"))
             d_e = self._parse_date_safe(v.get("end_date")) or d_s
             if not d_s or not d_e:
                 continue
             uid = str(v.get("user_id"))
-            cur_d = max(start_date, d_s)
-            end_d = min(end_date, d_e)
-            while cur_d <= end_d:
-                if cur_d.weekday() < 5 and cur_d not in pl_holidays:
-                    leave_dates_by_user[uid].add(cur_d)
-                cur_d += timedelta(days=1)
+            cur_all = d_s
+            while cur_all <= d_e:
+                all_leave_dates_by_user[uid].add(cur_all)
+                if start_date <= cur_all <= end_date and cur_all.weekday() < 5 and cur_all not in pl_holidays:
+                    leave_dates_by_user[uid].add(cur_all)
+                cur_all += timedelta(days=1)
 
-        for emp in uop_emps:
-            leave_hours = len(leave_dates_by_user.get(emp.id, set())) * 8.0 * emp.fte_or_target
-            emp.target_hours = max(0.0, full_uop_hours * emp.fte_or_target - leave_hours)
-        for emp in other_emps:
-            if emp.is_franchisee and emp.fte_or_target <= 0 and len(emp.requested_shifts) > 0:
-                # Jeśli franczyzobiorca nie wpisał limitu godzin w ustawieniach, ale podał własną dyspozycję,
-                # uwzględnij jego zgłoszone dni w grafiku
-                emp.target_hours = float(len(emp.requested_shifts)) * 8.5
-            else:
-                emp.target_hours = emp.fte_or_target
+        self._compute_period_targets_and_caps(start_date, end_date, pl_holidays, all_leave_dates_by_user)
 
-        # Filtruj pracowników/ajenta z 0 godzin docelowych — nie biorą udziału w grafiku
-        zero_hour_employees = [e for e in self.employees if e.target_hours <= 0]
+        # Filtruj pracowników/ajenta z 0 godzin docelowych i maksymalnych — nie biorą udziału w grafiku
+        zero_hour_employees = [
+            e for e in self.employees if e.target_hours <= 0 and self._get_max_hours(e) <= 0
+        ]
         for e in zero_hour_employees:
             self.logs.append(f"[INFO] Pracownik/Ajent {e.first_name} {e.last_name} pominięty — docelowe godziny = 0.")
-        self.employees = [e for e in self.employees if e.target_hours > 0]
+        self.employees = [
+            e for e in self.employees if e.target_hours > 0 or self._get_max_hours(e) > 0
+        ]
 
         # KROK 1: Deterministyczny silnik optymalizacyjny Google OR-Tools (CP-SAT)
         cp_sat_succeeded = self._run_ortools_cp_sat(start_date, end_date, leave_dates_by_user, full_uop_hours)
@@ -922,11 +1190,21 @@ class ScheduleGenerator:
 
             curr += timedelta(days=1)
 
+        merged_draft_schedule = dict(self.preserved_draft_schedule_days)
+        merged_draft_schedule.update(final_schedule_for_json)
+        sorted_draft_schedule = dict(sorted(merged_draft_schedule.items(), key=lambda kv: kv[0]))
+
+        all_draft_dates = [self._parse_date_safe(k) for k in sorted_draft_schedule.keys()]
+        valid_draft_dates = [d for d in all_draft_dates if d is not None]
+        draft_start_date = min(valid_draft_dates) if valid_draft_dates else start_date
+        draft_end_date = max(valid_draft_dates) if valid_draft_dates else end_date
+
+        await self.db.schedule_drafts.delete_many({"franchise_code": self.franchise_code})
         draft_document = {
             "franchise_code": self.franchise_code,
-            "start_date": datetime.combine(start_date, time.min),
-            "end_date": datetime.combine(end_date, time.min),
-            "schedule": final_schedule_for_json,
+            "start_date": datetime.combine(draft_start_date, time.min),
+            "end_date": datetime.combine(draft_end_date, time.min),
+            "schedule": sorted_draft_schedule,
             "conflicts": self.logs,
             "status": "DRAFT",
             "created_at": datetime.utcnow()
@@ -1120,6 +1398,7 @@ class ScheduleGenerator:
                         role_permissions=emp.store_roles or "KASA_I_SKLEP",
                         leaves=emp_leaves,
                         unavailability=emp_unav,
+                        boundary_shifts=emp.boundary_shifts,
                         preferences=pref_enum,
                         preferred_shifts=mapped_pref_shifts,
                         requested_shifts=emp_req_shifts,
@@ -1302,8 +1581,6 @@ async def generate_schedule_for_period(db: motor.motor_asyncio.AsyncIOMotorDatab
     if not franchise_code:
         raise ValueError("Użytkownik nie jest przypisany do żadnego sklepu.")
 
-    await db.schedule_drafts.delete_many({"franchise_code": franchise_code})
-    
     if start_date_str and end_date_str:
         start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
         end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date()

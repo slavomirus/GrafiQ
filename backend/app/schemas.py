@@ -663,6 +663,7 @@ class ShiftHoursUpdate(BaseModel):
     end_time: Any
     shift_type: Optional[str] = None
     user_id: Optional[str] = None
+    date: Optional[str] = None
 
 class DraftShiftUpdate(BaseModel):
     date: date

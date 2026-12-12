@@ -37,7 +37,7 @@ router_schedules = APIRouter()
 
 logger = logging.getLogger(__name__)
 
-@router.put("/shifts/{shift_id}", response_model=schemas.MessageResponse)
+@router.put("/shifts/{shift_id:path}", response_model=schemas.MessageResponse)
 async def update_shift_hours_endpoint(
     shift_id: str,
     shift_data: schemas.ShiftHoursUpdate,
@@ -404,33 +404,45 @@ async def get_schedule_details_endpoint(
              raise HTTPException(status_code=400, detail="Invalid ID format")
 
         franchise_code = current_user.get("franchise_code")
-        
-        schedule = await db.schedules.find_one({"_id": oid, "franchise_code": franchise_code})
+        raw_codes = current_user.get("franchise_codes") or []
+        user_franchises = [c.strip() for c in raw_codes if isinstance(c, str) and c.strip()]
+        if franchise_code and franchise_code not in user_franchises:
+            user_franchises.append(franchise_code)
+
+        franchise_filter = {"$in": user_franchises} if user_franchises else franchise_code
+
+        schedule = await db.schedules.find_one({"_id": oid, "franchise_code": franchise_filter})
         is_published = True
-        
+
         if not schedule:
             if current_user["role"] == models.UserRole.EMPLOYEE.value:
                 raise HTTPException(status_code=404, detail="Grafik nie znaleziony")
-            schedule = await db.schedule_drafts.find_one({"_id": oid, "franchise_code": franchise_code})
+            schedule = await db.schedule_drafts.find_one({"_id": oid, "franchise_code": franchise_filter})
             is_published = False
 
         if not schedule:
             raise HTTPException(status_code=404, detail="Grafik nie znaleziony")
 
+        sched_franchise = schedule.get("franchise_code") or franchise_code
         schedule["_id"] = str(schedule["_id"])
         schedule["id"] = schedule["_id"]
         if "status" not in schedule or not schedule["status"]:
             schedule["status"] = "published" if is_published else "DRAFT"
 
         # WZBOGACENIE O GODZINY (Święta i Ustawienia)
-        await enrich_schedule_data(db, franchise_code, schedule)
-        
-        users = await db.users.find({"franchise_code": franchise_code}).to_list(length=None)
+        await enrich_schedule_data(db, sched_franchise, schedule)
+
+        users = await db.users.find({
+            "$or": [
+                {"franchise_code": sched_franchise},
+                {"franchise_codes": sched_franchise}
+            ]
+        }).to_list(length=None)
         user_map = {str(u["_id"]): u for u in users}
-        
+
         shifts_by_date = {}
         schedule_data = schedule.get("schedule", {})
-        
+
         for date_str, day_schedule in schedule_data.items():
             shifts_list = []
             if isinstance(day_schedule, dict):
@@ -440,19 +452,23 @@ async def get_schedule_details_endpoint(
                     continue
 
                 for shift_name, shift_details in day_schedule.items():
+                    if shift_name == "vacations":
+                        continue
                     if isinstance(shift_details, dict):
                         # Puste/fallbacki zostały już nadpisane w enrich_schedule_data
                         start_time_str = shift_details.get("start_time", "00:00")
                         end_time_str = shift_details.get("end_time", "00:00")
-                        
+
                         start_iso = start_time_str
                         end_iso = end_time_str
 
                         employees = shift_details.get("employees", [])
                         for emp in employees:
-                            user_id = emp.get("id") if isinstance(emp, dict) else emp
+                            raw_uid = (emp.get("id") or emp.get("_id")) if isinstance(emp, dict) else emp
+                            user_id = str(raw_uid) if raw_uid else None
                             if user_id:
-                                # Poprawka KeyError: 'id' na '_id' dla MongoDB
+                                emp_start = (emp.get("start_time") if isinstance(emp, dict) else None) or start_iso
+                                emp_end = (emp.get("end_time") if isinstance(emp, dict) else None) or end_iso
                                 raw_id = f"{schedule['_id']}:{date_str}:{shift_name}:{user_id}"
                                 shift_id = base64.b64encode(raw_id.encode('utf-8')).decode('utf-8')
 
@@ -460,14 +476,17 @@ async def get_schedule_details_endpoint(
                                     "shift_id": shift_id,
                                     "user_id": user_id,
                                     "shift_type": shift_name,
-                                    "start_time": start_iso,
-                                    "end_time": end_iso
+                                    "start_time": str(emp_start)[:5],
+                                    "end_time": str(emp_end)[:5]
                                 }
+                                first_name = emp.get("first_name", "") if isinstance(emp, dict) else ""
+                                last_name = emp.get("last_name", "") if isinstance(emp, dict) else ""
                                 if user_id in user_map:
                                     user = user_map[user_id]
-                                    first_name = user.get("first_name", "")
-                                    last_name = user.get("last_name", "")
-                                    
+                                    first_name = user.get("first_name", first_name)
+                                    last_name = user.get("last_name", last_name)
+
+                                if first_name or last_name:
                                     shift_obj["first_name"] = first_name
                                     shift_obj["last_name"] = last_name
                                     shift_obj["firstName"] = first_name
@@ -480,7 +499,7 @@ async def get_schedule_details_endpoint(
                                         "lastName": last_name
                                     }
                                     shift_obj["user"] = shift_obj["employee"]
-                                    
+
                                 shifts_list.append(shift_obj)
             shifts_by_date[date_str] = shifts_list
         
@@ -784,13 +803,20 @@ async def update_published_schedule(
 
             for employee in shift_details.get("employees", []):
                 try:
+                    emp_id_val = employee.get("id") if isinstance(employee, dict) else employee
+                    if not emp_id_val:
+                        continue
+                    emp_uid = ObjectId(emp_id_val) if ObjectId.is_valid(str(emp_id_val)) else str(emp_id_val)
+                    emp_s_time = (employee.get("start_time") if isinstance(employee, dict) else None) or shift_details.get("start_time", "00:00")
+                    emp_e_time = (employee.get("end_time") if isinstance(employee, dict) else None) or shift_details.get("end_time", "00:00")
                     flat_shifts_to_insert.append({
                         "franchise_code": franchise_code,
-                        "user_id": ObjectId(employee["id"]),
+                        "user_id": emp_uid,
                         "date": current_date,
                         "shift_name": shift_name,
-                        "start_time": shift_details.get("start_time", "00:00"),
-                        "end_time": shift_details.get("end_time", "00:00"),
+                        "shift_type": shift_name,
+                        "start_time": str(emp_s_time)[:5],
+                        "end_time": str(emp_e_time)[:5],
                         "published_at": published_at,
                         "published_by": published_by
                     })
@@ -820,7 +846,7 @@ async def add_shift_endpoint(
         logger.error(f"Błąd dodawania zmiany: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Błąd serwera")
 
-@router.delete("/shifts/{shift_id}", response_model=schemas.MessageResponse)
+@router.delete("/shifts/{shift_id:path}", response_model=schemas.MessageResponse)
 async def delete_shift_endpoint(
     shift_id: str,
     current_user: dict = Depends(get_current_admin_user),

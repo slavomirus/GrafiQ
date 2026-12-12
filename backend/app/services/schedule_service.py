@@ -8,6 +8,7 @@ from fastapi import HTTPException, status
 import motor.motor_asyncio
 from typing import List, Dict, Optional, Any, Tuple
 import base64
+import urllib.parse
 from .. import models, schemas
 import json
 import calendar
@@ -359,59 +360,100 @@ async def enrich_schedule_data(db: motor.motor_asyncio.AsyncIOMotorDatabase, fra
     store_settings, holidays_map = await get_store_settings_and_holidays(db, franchise_code)
     return apply_shift_times(schedule_data, store_settings, holidays_map)
 
-# Poniżej reszta pliku bez zmian
+def _decode_shift_id(raw_encoded: str) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Dekoduje identyfikator zmiany z formatu Base64, URL-safe Base64 lub jawnego 'scheduleId:YYYY-MM-DD:shiftType:userId'."""
+    s = urllib.parse.unquote(str(raw_encoded or "").strip())
+    if not s:
+        return None, None, None, None
+
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) >= 3:
+            return parts[0] or None, parts[1] or None, parts[2] or None, (parts[3] if len(parts) >= 4 else None)
+
+    padded = s + ("=" * (-len(s) % 4))
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(padded).decode("utf-8")
+            if ":" in decoded:
+                parts = decoded.split(":")
+                if len(parts) >= 3:
+                    return parts[0] or None, parts[1] or None, parts[2] or None, (parts[3] if len(parts) >= 4 else None)
+        except Exception:
+            continue
+
+    if "-" in s:
+        parts = s.split("-")
+        if len(parts) >= 5 and len(parts[0]) == 4:
+            return None, f"{parts[0]}-{parts[1]}-{parts[2]}", parts[3] or None, parts[4] or None
+
+    return None, None, None, None
+
+
+def _extract_user_franchises(current_user: dict) -> Tuple[Optional[str], List[str]]:
+    franchise_code_raw = current_user.get("franchise_code")
+    franchise_code = franchise_code_raw.strip() if isinstance(franchise_code_raw, str) and franchise_code_raw.strip() else None
+    raw_list = current_user.get("franchise_codes") or []
+    codes = [c.strip() for c in raw_list if isinstance(c, str) and c.strip()]
+    if franchise_code and franchise_code not in codes:
+        codes.append(franchise_code)
+    return franchise_code, codes
+
+
+def _normalize_target_shift_key(
+    raw_type: Optional[str],
+    day_sched: dict,
+    user_id_str: Optional[str] = None,
+    fallback_key: str = "morning",
+) -> str:
+    s = str(raw_type or fallback_key or "morning").strip().lower()
+    if s in ("morning", "r", "rano", "ranek"):
+        return "morning"
+    if s in ("mid", "middle", "m", "środek", "srodek", "międzyzmiana", "miedzyzmiana"):
+        if isinstance(day_sched, dict):
+            if "middle" in day_sched:
+                return "middle"
+            if "mid" in day_sched:
+                return "mid"
+        return "middle"
+    if s in ("closing", "z", "zamknięcie", "zamkniecie", "wieczór", "wieczor"):
+        return "closing"
+    if s in ("promo", "p", "promocja"):
+        return "promo"
+    if s in ("custom", "w", "własna", "wlasna", "inne") or s.startswith("custom"):
+        if s.startswith("custom_"):
+            return s
+        if str(fallback_key or "").lower().startswith("custom"):
+            return fallback_key
+        if user_id_str:
+            return f"custom_{str(user_id_str)[-4:]}"
+        return "custom"
+    return raw_type or fallback_key or "morning"
+
+
+# Poniżej reszta pliku
 async def update_shift_hours(db: motor.motor_asyncio.AsyncIOMotorDatabase, shift_id: str, shift_data: schemas.ShiftHoursUpdate, current_user: dict):
-    schedule_id_str = None
-    date_str = None
-    shift_name = None
-    user_id_str = shift_data.user_id
+    schedule_id_str, date_str, shift_name, decoded_uid = _decode_shift_id(shift_id)
+    user_id_str = str(shift_data.user_id or decoded_uid or "").strip() or None
+    date_str = str(date_str or shift_data.date or "").strip() or None
 
-    # 1. Dekodowanie ID (base64 lub string)
-    try:
-        decoded_id = base64.b64decode(shift_id).decode('utf-8')
-        parts = decoded_id.split(':')
-        if len(parts) >= 3:
-            schedule_id_str = parts[0]
-            date_str = parts[1]
-            shift_name = parts[2]
-            if len(parts) >= 4 and not user_id_str:
-                user_id_str = parts[3]
-    except Exception:
-        pass
-
-    if not schedule_id_str and ":" in shift_id:
-        parts = shift_id.split(':')
-        if len(parts) >= 3:
-            schedule_id_str = parts[0]
-            date_str = parts[1]
-            shift_name = parts[2]
-            if len(parts) >= 4 and not user_id_str:
-                user_id_str = parts[3]
-
-    if not schedule_id_str or not date_str or not shift_name:
+    if not schedule_id_str or not date_str or not (shift_name or shift_data.shift_type):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nieprawidłowy format ID zmiany.")
 
-    try:
-        schedule_id = ObjectId(schedule_id_str)
-    except Exception:
-        schedule_id = schedule_id_str
+    schedule_oid = ObjectId(schedule_id_str) if ObjectId.is_valid(schedule_id_str) else schedule_id_str
+    franchise_code, franchise_codes = _extract_user_franchises(current_user)
+    is_admin = current_user.get("role") == models.UserRole.ADMIN.value
 
-    franchise_code = current_user.get("franchise_code")
-    franchise_codes = current_user.get("franchise_codes", [])
-    if franchise_code and franchise_code not in franchise_codes:
-        franchise_codes.append(franchise_code)
+    query_by_id: Dict[str, Any] = {"_id": schedule_oid}
+    if not is_admin and franchise_codes:
+        query_by_id["franchise_code"] = {"$in": franchise_codes}
 
-    schedule = await db.schedules.find_one({
-        "_id": schedule_id,
-        "franchise_code": {"$in": franchise_codes} if franchise_codes else franchise_code
-    })
+    schedule = await db.schedules.find_one(query_by_id)
     is_draft = False
     if not schedule:
-        schedule = await db.schedule_drafts.find_one({
-            "_id": schedule_id,
-            "franchise_code": {"$in": franchise_codes} if franchise_codes else franchise_code
-        })
-        is_draft = True
+        schedule = await db.schedule_drafts.find_one(query_by_id)
+        if schedule:
+            is_draft = True
 
     if not schedule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grafik nie został znaleziony.")
@@ -419,78 +461,176 @@ async def update_shift_hours(db: motor.motor_asyncio.AsyncIOMotorDatabase, shift
     target_franchise_code = schedule.get("franchise_code") or franchise_code
     collection = db.schedule_drafts if is_draft else db.schedules
 
-    # Bezpieczna serializacja czasów (obsługa time oraz string "HH:MM")
-    if hasattr(shift_data.start_time, 'strftime'):
-        start_time_str = shift_data.start_time.strftime('%H:%M')
+    if hasattr(shift_data.start_time, "strftime"):
+        start_time_str = shift_data.start_time.strftime("%H:%M")
     else:
-        start_time_str = str(shift_data.start_time)[:5]
+        start_time_str = str(shift_data.start_time).strip()[:5]
 
-    if hasattr(shift_data.end_time, 'strftime'):
-        end_time_str = shift_data.end_time.strftime('%H:%M')
+    if hasattr(shift_data.end_time, "strftime"):
+        end_time_str = shift_data.end_time.strftime("%H:%M")
     else:
-        end_time_str = str(shift_data.end_time)[:5]
+        end_time_str = str(shift_data.end_time).strip()[:5]
 
-    # Mapowanie klucza zmiany (np. mid vs middle)
-    shift_keys = [shift_name]
-    if shift_name == "mid":
-        shift_keys.append("middle")
-    elif shift_name == "middle":
-        shift_keys.append("mid")
+    raw_day_sched = schedule.get("schedule", {}).get(date_str, {})
+    day_schedule: Dict[str, Any] = dict(raw_day_sched) if isinstance(raw_day_sched, dict) else {}
+    day_schedule.pop("is_closed", None)
 
-    day_schedule = schedule.get("schedule", {}).get(date_str, {})
-    matched_key = shift_name
-    for k in shift_keys:
-        if k in day_schedule:
-            matched_key = k
+    def _emp_matches(emp_entry: Any, uid: str) -> bool:
+        if isinstance(emp_entry, dict):
+            eid = emp_entry.get("id") if emp_entry.get("id") is not None else emp_entry.get("_id")
+            return str(eid) == str(uid)
+        return str(emp_entry) == str(uid)
+
+    # Ustal obecny klucz zmiany w tym dniu
+    candidate_old_keys = []
+    if shift_name:
+        candidate_old_keys.append(shift_name)
+        if shift_name == "mid":
+            candidate_old_keys.append("middle")
+        elif shift_name == "middle":
+            candidate_old_keys.append("mid")
+
+    matched_old_key = shift_name or "morning"
+    for ck in candidate_old_keys:
+        if ck in day_schedule:
+            matched_old_key = ck
             break
 
-    # Aktualizacja godzin w obiekcie grafiku: jeśli w zmianie jest więcej niż 1 pracownik (np. zmiana promocji
-    # 14:30-23:00 oraz 17:00-23:00), nie nadpisujemy godzin całej grupy przy edycji pojedynczej osoby!
-    existing_emps = day_schedule.get(matched_key, {}).get("employees", []) if isinstance(day_schedule.get(matched_key), dict) else []
-    if not user_id_str or len(existing_emps) <= 1:
-        update_path_start = f"schedule.{date_str}.{matched_key}.start_time"
-        update_path_end = f"schedule.{date_str}.{matched_key}.end_time"
-        await collection.update_one(
-            {"_id": schedule["_id"]},
-            {"$set": {update_path_start: start_time_str, update_path_end: end_time_str}}
-        )
+    # Jeśli pracownik był przypisany w innym kluczu tego dnia (np. custom lub zmieniony klucz), znajdź go
+    existing_emp_dict: Optional[dict] = None
+    if user_id_str:
+        for b_key, b_val in day_schedule.items():
+            if b_key == "vacations" or not isinstance(b_val, dict):
+                continue
+            for e in b_val.get("employees", []) or []:
+                if _emp_matches(e, user_id_str):
+                    if isinstance(e, dict):
+                        existing_emp_dict = e
+                    if matched_old_key not in day_schedule or not any(
+                        _emp_matches(x, user_id_str) for x in (day_schedule.get(matched_old_key, {}).get("employees") or [])
+                    ):
+                        matched_old_key = b_key
+                    break
 
-    # Jeśli zmiana dotyczy konkretnego pracownika, aktualizujemy jego wpis w tablicy employees
+    target_key = _normalize_target_shift_key(
+        shift_data.shift_type or matched_old_key,
+        day_schedule,
+        user_id_str=user_id_str,
+        fallback_key=matched_old_key,
+    )
+
     if user_id_str:
         user_oid = ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None
+        first_name = (existing_emp_dict or {}).get("first_name", "")
+        last_name = (existing_emp_dict or {}).get("last_name", "")
+        if not first_name and not last_name:
+            user_doc = await db.users.find_one({"_id": user_oid}) if user_oid else None
+            if not user_doc:
+                user_doc = await db.users.find_one({"_id": user_id_str})
+            if user_doc:
+                first_name = user_doc.get("first_name", "")
+                last_name = user_doc.get("last_name", "")
+
+        updated_emp_obj = {
+            "id": str(user_id_str),
+            "first_name": first_name,
+            "last_name": last_name,
+            "start_time": start_time_str,
+            "end_time": end_time_str,
+        }
+
+        # 1. Usuń pracownika ze wszystkich pozostałych zmian w tym dniu (gdy zmieniono typ zmiany)
+        for b_key in list(day_schedule.keys()):
+            if b_key == "vacations" or b_key == target_key:
+                continue
+            b_val = day_schedule.get(b_key)
+            if not isinstance(b_val, dict):
+                continue
+            old_emps = b_val.get("employees") or []
+            filtered_emps = [e for e in old_emps if not _emp_matches(e, user_id_str)]
+            if len(filtered_emps) != len(old_emps):
+                if not filtered_emps and str(b_key).lower().startswith("custom"):
+                    day_schedule.pop(b_key, None)
+                else:
+                    new_b = dict(b_val)
+                    new_b["employees"] = filtered_emps
+                    day_schedule[b_key] = new_b
+
+        # 2. Zaktualizuj lub dodaj pracownika w docelowej zmianie target_key
+        target_bucket = dict(day_schedule.get(target_key) or {})
+        target_emps = list(target_bucket.get("employees") or [])
+        replaced = False
+        new_target_emps = []
+        for e in target_emps:
+            if _emp_matches(e, user_id_str):
+                new_target_emps.append(updated_emp_obj)
+                replaced = True
+            else:
+                new_target_emps.append(e)
+        if not replaced:
+            new_target_emps.append(updated_emp_obj)
+
+        target_bucket["employees"] = new_target_emps
+        if len(new_target_emps) <= 1 or not target_bucket.get("start_time"):
+            target_bucket["start_time"] = start_time_str
+            target_bucket["end_time"] = end_time_str
+            target_bucket["is_custom"] = True
+        day_schedule[target_key] = target_bucket
+
         await collection.update_one(
-            {
-                "_id": schedule["_id"],
-                f"schedule.{date_str}.{matched_key}.employees.id": str(user_id_str)
-            },
+            {"_id": schedule["_id"]},
             {
                 "$set": {
-                    f"schedule.{date_str}.{matched_key}.employees.$.start_time": start_time_str,
-                    f"schedule.{date_str}.{matched_key}.employees.$.end_time": end_time_str,
+                    f"schedule.{date_str}": day_schedule,
+                    "updated_at": datetime.utcnow(),
                 }
-            }
+            },
         )
 
-        # Aktualizujemy płaską kolekcję db.schedule (dla Dashboardu pracownika)
+        # 3. Synchronizuj płaską kolekcję db.schedule dla opublikowanego grafiku
         if not is_draft:
             shift_d = datetime.strptime(date_str, "%Y-%m-%d").date()
-            u_target = user_oid if user_oid else user_id_str
-            await db.schedule.update_one(
-                {
-                    "user_id": u_target,
-                    "franchise_code": target_franchise_code,
-                    "date": datetime.combine(shift_d, time.min)
-                },
-                {
-                    "$set": {
-                        "start_time": start_time_str,
-                        "end_time": end_time_str,
-                        "updated_at": datetime.utcnow()
-                    }
-                }
-            )
+            day_start_dt = datetime.combine(shift_d, time.min)
+            day_end_dt = datetime.combine(shift_d, time.max)
+            user_targets: List[Any] = [str(user_id_str)]
+            if user_oid:
+                user_targets.append(user_oid)
 
-    return {"message": "Godziny zaktualizowane."}
+            await db.schedule.delete_many({
+                "user_id": {"$in": user_targets},
+                "franchise_code": target_franchise_code,
+                "$or": [
+                    {"date": {"$gte": day_start_dt, "$lte": day_end_dt}},
+                    {"date": date_str},
+                ],
+            })
+            await db.schedule.insert_one({
+                "user_id": user_oid if user_oid else str(user_id_str),
+                "franchise_code": target_franchise_code,
+                "date": day_start_dt,
+                "shift_name": target_key,
+                "shift_type": target_key,
+                "start_time": start_time_str,
+                "end_time": end_time_str,
+                "updated_at": datetime.utcnow(),
+            })
+    else:
+        target_bucket = dict(day_schedule.get(target_key) or {})
+        target_bucket["start_time"] = start_time_str
+        target_bucket["end_time"] = end_time_str
+        target_bucket["is_custom"] = True
+        day_schedule[target_key] = target_bucket
+        await collection.update_one(
+            {"_id": schedule["_id"]},
+            {
+                "$set": {
+                    f"schedule.{date_str}": day_schedule,
+                    "updated_at": datetime.utcnow(),
+                }
+            },
+        )
+
+    return {"message": "Zmiana została zaktualizowana."}
 
 async def get_schedules_history(
     db: motor.motor_asyncio.AsyncIOMotorDatabase, 
@@ -901,37 +1041,30 @@ async def update_draft_shift(db, draft_id, shift_data, current_user):
     pass
 
 async def add_shift_to_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, schedule_id: str, shift_data: dict, current_user: dict):
-    user_id_str = shift_data.get("user_id")
-    date_str = shift_data.get("date")
+    user_id_str = str(shift_data.get("user_id") or "").strip()
+    date_str = str(shift_data.get("date") or "").strip()
     shift_type = shift_data.get("shift_type", "morning")
-    start_time_str = shift_data.get("start_time", "06:00")
-    end_time_str = shift_data.get("end_time", "14:30")
+    start_time_str = str(shift_data.get("start_time", "06:00")).strip()[:5]
+    end_time_str = str(shift_data.get("end_time", "14:30")).strip()[:5]
 
     if not user_id_str or not date_str:
         raise HTTPException(status_code=400, detail="Wymagane pola: user_id oraz date.")
 
-    # Format times to HH:MM
-    if len(start_time_str) > 5:
-        start_time_str = start_time_str[:5]
-    if len(end_time_str) > 5:
-        end_time_str = end_time_str[:5]
+    franchise_code, franchise_codes = _extract_user_franchises(current_user)
+    is_admin = current_user.get("role") == models.UserRole.ADMIN.value
 
-    franchise_code = current_user.get("franchise_code")
-    franchise_codes = current_user.get("franchise_codes", [])
-    if franchise_code and franchise_code not in franchise_codes:
-        franchise_codes.append(franchise_code)
-
-    sched_query = {}
-    if ObjectId.is_valid(schedule_id):
-        sched_query["_id"] = ObjectId(schedule_id)
-    else:
-        sched_query["_id"] = schedule_id
+    sched_query: Dict[str, Any] = {
+        "_id": ObjectId(schedule_id) if ObjectId.is_valid(schedule_id) else schedule_id
+    }
+    if not is_admin and franchise_codes:
+        sched_query["franchise_code"] = {"$in": franchise_codes}
 
     schedule_doc = await db.schedules.find_one(sched_query)
     is_draft = False
     if not schedule_doc:
         schedule_doc = await db.schedule_drafts.find_one(sched_query)
-        is_draft = True
+        if schedule_doc:
+            is_draft = True
 
     if not schedule_doc:
         raise HTTPException(status_code=404, detail="Grafik nie został znaleziony.")
@@ -940,20 +1073,14 @@ async def add_shift_to_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, sc
     sched_id = schedule_doc["_id"]
     collection = db.schedule_drafts if is_draft else db.schedules
 
-    day_sched = schedule_doc.get("schedule", {}).get(date_str, {})
-    shift_key = shift_type
-    if shift_type in ["mid", "middle"]:
-        if "middle" in day_sched:
-            shift_key = "middle"
-        elif "mid" in day_sched:
-            shift_key = "mid"
-        else:
-            shift_key = "middle"
+    raw_day_sched = schedule_doc.get("schedule", {}).get(date_str, {})
+    day_sched: Dict[str, Any] = dict(raw_day_sched) if isinstance(raw_day_sched, dict) else {}
+    day_sched.pop("is_closed", None)
+
+    shift_key = _normalize_target_shift_key(shift_type, day_sched, user_id_str=user_id_str, fallback_key="morning")
 
     user_oid = ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None
-    user_doc = None
-    if user_oid:
-        user_doc = await db.users.find_one({"_id": user_oid})
+    user_doc = await db.users.find_one({"_id": user_oid}) if user_oid else None
     if not user_doc:
         user_doc = await db.users.find_one({"_id": user_id_str})
 
@@ -965,65 +1092,80 @@ async def add_shift_to_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, sc
         "first_name": first_name,
         "last_name": last_name,
         "start_time": start_time_str,
-        "end_time": end_time_str
+        "end_time": end_time_str,
     }
 
-    pull_filters = [
-        {"id": str(user_id_str)},
-        {"_id": str(user_id_str)},
-        str(user_id_str)
-    ]
-    if user_oid:
-        pull_filters.extend([{"id": user_oid}, {"_id": user_oid}, user_oid])
+    def _emp_matches(emp_entry: Any, uid: str) -> bool:
+        if isinstance(emp_entry, dict):
+            eid = emp_entry.get("id") if emp_entry.get("id") is not None else emp_entry.get("_id")
+            return str(eid) == str(uid)
+        return str(emp_entry) == str(uid)
 
-    # Usuń ewentualne stare przypisanie tego pracownika w tym dniu
-    for k in ["morning", "mid", "middle", "closing", "promo", shift_key]:
-        for pf in pull_filters:
-            await collection.update_one(
-                {"_id": sched_id},
-                {"$pull": {f"schedule.{date_str}.{k}.employees": pf}}
-            )
+    # Usuń ewentualne stare przypisanie tego pracownika w tym dniu ze wszystkich zmian
+    for k in list(day_sched.keys()):
+        if k == "vacations":
+            continue
+        b_val = day_sched.get(k)
+        if not isinstance(b_val, dict):
+            continue
+        old_emps = b_val.get("employees") or []
+        filtered_emps = [e for e in old_emps if not _emp_matches(e, user_id_str)]
+        if len(filtered_emps) != len(old_emps):
+            if not filtered_emps and str(k).lower().startswith("custom") and k != shift_key:
+                day_sched.pop(k, None)
+            else:
+                new_b = dict(b_val)
+                new_b["employees"] = filtered_emps
+                day_sched[k] = new_b
 
-    existing_bucket = day_sched.get(shift_key, {}) if isinstance(day_sched, dict) else {}
-    existing_emps_in_bucket = existing_bucket.get("employees", []) if isinstance(existing_bucket, dict) else []
-    update_ops = {}
-    if not existing_emps_in_bucket or not existing_bucket.get("start_time"):
-        update_ops[f"schedule.{date_str}.{shift_key}.start_time"] = start_time_str
-        update_ops[f"schedule.{date_str}.{shift_key}.end_time"] = end_time_str
-
-    update_doc = {"$push": {f"schedule.{date_str}.{shift_key}.employees": emp_obj}}
-    if update_ops:
-        update_doc["$set"] = update_ops
+    target_bucket = dict(day_sched.get(shift_key) or {})
+    existing_emps_in_bucket = list(target_bucket.get("employees") or [])
+    existing_emps_in_bucket.append(emp_obj)
+    target_bucket["employees"] = existing_emps_in_bucket
+    if len(existing_emps_in_bucket) <= 1 or not target_bucket.get("start_time"):
+        target_bucket["start_time"] = start_time_str
+        target_bucket["end_time"] = end_time_str
+        target_bucket["is_custom"] = True
+    day_sched[shift_key] = target_bucket
 
     await collection.update_one(
         {"_id": sched_id},
-        update_doc
+        {
+            "$set": {
+                f"schedule.{date_str}": day_sched,
+                "updated_at": datetime.utcnow(),
+            }
+        },
     )
 
     if not is_draft:
         shift_d = datetime.strptime(date_str, "%Y-%m-%d").date()
-        u_target = user_oid if user_oid else user_id_str
-        await db.schedule.update_one(
-            {
-                "user_id": u_target,
-                "franchise_code": target_franchise_code,
-                "date": datetime.combine(shift_d, time.min)
-            },
-            {
-                "$set": {
-                    "user_id": u_target,
-                    "franchise_code": target_franchise_code,
-                    "date": datetime.combine(shift_d, time.min),
-                    "start_time": start_time_str,
-                    "end_time": end_time_str,
-                    "shift_type": shift_key,
-                    "updated_at": datetime.utcnow()
-                }
-            },
-            upsert=True
-        )
+        day_start_dt = datetime.combine(shift_d, time.min)
+        day_end_dt = datetime.combine(shift_d, time.max)
+        user_targets: List[Any] = [str(user_id_str)]
+        if user_oid:
+            user_targets.append(user_oid)
 
-    if user_oid:
+        await db.schedule.delete_many({
+            "user_id": {"$in": user_targets},
+            "franchise_code": target_franchise_code,
+            "$or": [
+                {"date": {"$gte": day_start_dt, "$lte": day_end_dt}},
+                {"date": date_str},
+            ],
+        })
+        await db.schedule.insert_one({
+            "user_id": user_oid if user_oid else str(user_id_str),
+            "franchise_code": target_franchise_code,
+            "date": day_start_dt,
+            "shift_name": shift_key,
+            "shift_type": shift_key,
+            "start_time": start_time_str,
+            "end_time": end_time_str,
+            "updated_at": datetime.utcnow(),
+        })
+
+    if user_oid and not is_draft:
         try:
             await send_push_to_user(
                 db,
@@ -1036,74 +1178,56 @@ async def add_shift_to_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, sc
 
     return {"message": "Zmiana została pomyślnie dodana."}
 
+
 async def delete_shift_from_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, shift_id_encoded: str, current_user: dict):
-    schedule_id_str = None
-    date_str = None
-    shift_name = None
-    user_id_str = None
-
-    try:
-        decoded = base64.b64decode(shift_id_encoded).decode('utf-8')
-        parts = decoded.split(':')
-        if len(parts) >= 3:
-            schedule_id_str = parts[0]
-            date_str = parts[1]
-            shift_name = parts[2]
-            if len(parts) >= 4:
-                user_id_str = parts[3]
-    except Exception:
-        pass
-
-    if not schedule_id_str and ":" in shift_id_encoded:
-        parts = shift_id_encoded.split(':')
-        if len(parts) >= 3:
-            schedule_id_str = parts[0]
-            date_str = parts[1]
-            shift_name = parts[2]
-            if len(parts) >= 4:
-                user_id_str = parts[3]
-
-    if not date_str and "-" in shift_id_encoded:
-        parts = shift_id_encoded.split('-')
-        if len(parts) >= 5:
-            date_str = f"{parts[0]}-{parts[1]}-{parts[2]}"
-            shift_name = parts[3]
-            user_id_str = parts[4]
+    schedule_id_str, date_str, shift_name, user_id_str = _decode_shift_id(shift_id_encoded)
 
     if not date_str or not shift_name:
         raise HTTPException(status_code=400, detail="Nieprawidłowy format ID zmiany.")
 
-    franchise_code = current_user.get("franchise_code")
-    franchise_codes = current_user.get("franchise_codes", [])
-    if franchise_code and franchise_code not in franchise_codes:
-        franchise_codes.append(franchise_code)
+    franchise_code, franchise_codes = _extract_user_franchises(current_user)
+    is_admin = current_user.get("role") == models.UserRole.ADMIN.value
 
     schedule_doc = None
+    is_draft = False
+
     if schedule_id_str:
-        sched_query = {}
-        if ObjectId.is_valid(schedule_id_str):
-            sched_query["_id"] = ObjectId(schedule_id_str)
-        else:
-            sched_query["_id"] = schedule_id_str
+        sched_query: Dict[str, Any] = {
+            "_id": ObjectId(schedule_id_str) if ObjectId.is_valid(schedule_id_str) else schedule_id_str
+        }
+        if not is_admin and franchise_codes:
+            sched_query["franchise_code"] = {"$in": franchise_codes}
 
         schedule_doc = await db.schedules.find_one(sched_query)
-        if not schedule_doc:
+        if schedule_doc:
+            is_draft = False
+        else:
             schedule_doc = await db.schedule_drafts.find_one(sched_query)
+            if schedule_doc:
+                is_draft = True
 
     if not schedule_doc and franchise_codes:
         shift_d = datetime.strptime(date_str, "%Y-%m-%d").date()
-        schedule_doc = await db.schedules.find_one({
+        day_start_dt = datetime.combine(shift_d, time.min)
+        day_end_dt = datetime.combine(shift_d, time.max)
+        date_range_query = {
             "franchise_code": {"$in": franchise_codes},
-            "start_date": {"$lte": shift_d},
-            "end_date": {"$gte": shift_d}
-        })
+            "start_date": {"$lte": day_end_dt},
+            "end_date": {"$gte": day_start_dt},
+        }
+        schedule_doc = await db.schedules.find_one(date_range_query)
+        if schedule_doc:
+            is_draft = False
+        else:
+            schedule_doc = await db.schedule_drafts.find_one(date_range_query)
+            if schedule_doc:
+                is_draft = True
 
     if not schedule_doc:
         raise HTTPException(status_code=404, detail="Grafik nie został znaleziony.")
 
     target_franchise_code = schedule_doc.get("franchise_code") or franchise_code
     sched_id = schedule_doc["_id"]
-    is_draft = "draft_id" in schedule_doc or schedule_doc.get("status") == "DRAFT"
     collection = db.schedule_drafts if is_draft else db.schedules
 
     shift_keys = [shift_name]
@@ -1112,46 +1236,82 @@ async def delete_shift_from_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabas
     elif shift_name == "middle":
         shift_keys.append("mid")
 
-    for s_key in shift_keys:
-        if user_id_str:
-            user_oid = ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None
-            pull_filters = [
-                {"id": str(user_id_str)},
-                {"_id": str(user_id_str)},
-                str(user_id_str)
-            ]
-            if user_oid:
-                pull_filters.extend([{"id": user_oid}, {"_id": user_oid}, user_oid])
+    def _emp_matches(emp_entry: Any, uid: str) -> bool:
+        if isinstance(emp_entry, dict):
+            eid = emp_entry.get("id") if emp_entry.get("id") is not None else emp_entry.get("_id")
+            return str(eid) == str(uid)
+        return str(emp_entry) == str(uid)
 
-            for pf in pull_filters:
-                await collection.update_one(
-                    {"_id": sched_id},
-                    {"$pull": {f"schedule.{date_str}.{s_key}.employees": pf}}
-                )
+    raw_day_sched = schedule_doc.get("schedule", {}).get(date_str, {})
+    day_sched: Dict[str, Any] = dict(raw_day_sched) if isinstance(raw_day_sched, dict) else {}
+
+    removed_any = False
+    for s_key in list(shift_keys):
+        if s_key not in day_sched or not isinstance(day_sched.get(s_key), dict):
+            continue
+        b_val = dict(day_sched[s_key])
+        if user_id_str:
+            old_emps = b_val.get("employees") or []
+            filtered_emps = [e for e in old_emps if not _emp_matches(e, user_id_str)]
+            if len(filtered_emps) != len(old_emps):
+                removed_any = True
+                if not filtered_emps and str(s_key).lower().startswith("custom"):
+                    day_sched.pop(s_key, None)
+                else:
+                    b_val["employees"] = filtered_emps
+                    day_sched[s_key] = b_val
         else:
-            await collection.update_one(
-                {"_id": sched_id},
-                {"$set": {f"schedule.{date_str}.{s_key}.employees": []}}
-            )
+            removed_any = True
+            if str(s_key).lower().startswith("custom"):
+                day_sched.pop(s_key, None)
+            else:
+                b_val["employees"] = []
+                day_sched[s_key] = b_val
+
+    # Fallback: jeśli nazwa zmiany uległa wcześniej zmianie (np. custom vs custom_xxxx), usuń tego pracownika z dowolnej zmiany roboczej w tym dniu
+    if not removed_any and user_id_str:
+        for b_key in list(day_sched.keys()):
+            if b_key == "vacations" or not isinstance(day_sched.get(b_key), dict):
+                continue
+            b_val = dict(day_sched[b_key])
+            old_emps = b_val.get("employees") or []
+            filtered_emps = [e for e in old_emps if not _emp_matches(e, user_id_str)]
+            if len(filtered_emps) != len(old_emps):
+                if not filtered_emps and str(b_key).lower().startswith("custom"):
+                    day_sched.pop(b_key, None)
+                else:
+                    b_val["employees"] = filtered_emps
+                    day_sched[b_key] = b_val
+
+    await collection.update_one(
+        {"_id": sched_id},
+        {
+            "$set": {
+                f"schedule.{date_str}": day_sched,
+                "updated_at": datetime.utcnow(),
+            }
+        },
+    )
 
     if not is_draft and user_id_str:
         shift_d = datetime.strptime(date_str, "%Y-%m-%d").date()
+        day_start_dt = datetime.combine(shift_d, time.min)
+        day_end_dt = datetime.combine(shift_d, time.max)
         user_oid = ObjectId(user_id_str) if ObjectId.is_valid(user_id_str) else None
-        user_query = [str(user_id_str)]
+        user_query: List[Any] = [str(user_id_str)]
         if user_oid:
             user_query.append(user_oid)
 
         await db.schedule.delete_many({
             "user_id": {"$in": user_query},
             "franchise_code": target_franchise_code,
-            "date": {"$in": [
-                datetime.combine(shift_d, time.min),
-                shift_d,
-                date_str
-            ]}
+            "$or": [
+                {"date": {"$gte": day_start_dt, "$lte": day_end_dt}},
+                {"date": date_str},
+            ],
         })
 
-    if user_id_str and ObjectId.is_valid(user_id_str):
+    if not is_draft and user_id_str and ObjectId.is_valid(user_id_str):
         try:
             await send_push_to_user(
                 db,

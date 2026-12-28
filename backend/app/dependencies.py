@@ -7,13 +7,32 @@ from jwt import PyJWTError
 from bson import ObjectId
 import motor.motor_asyncio
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .database import get_db
 from . import models, security
 
 logger = logging.getLogger(__name__)
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
+
+
+def _coerce_utc_naive(val) -> Optional[datetime]:
+    """Bezpiecznie konwertuje datetime (naive/aware) lub ISO string do naive UTC datetime."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            return val.astimezone(timezone.utc).replace(tzinfo=None)
+        return val
+    if isinstance(val, str):
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
+        except Exception:
+            return None
+    return None
 
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
@@ -133,34 +152,64 @@ async def get_current_active_user(
     current_user["subscription_expired"] = False
 
     if role in [models.UserRole.FRANCHISEE.value, models.UserRole.EMPLOYEE.value] and franchise_code:
-        # Znajdź właściciela / właścicieli (franczyzobiorców) tego sklepu
+        # Znajdź wszystkich właścicieli (franczyzobiorców) przypisanych do tego sklepu.
+        # Dzięki temu ważna subskrypcja / kod VIP na jednym koncie franczyzobiorcy sklepu
+        # odblokowuje zarówno pracowników, jak i współfranczyzobiorców tego samego sklepu.
+        store_franchisees = await db.users.find({
+            "role": models.UserRole.FRANCHISEE.value,
+            "$or": [
+                {"franchise_code": franchise_code},
+                {"franchise_codes": franchise_code}
+            ]
+        }).to_list(length=None)
+
+        franchisees = []
         if role == models.UserRole.FRANCHISEE.value:
-            franchisees = [current_user]
+            franchisees.append(current_user)
+            cur_id = str(current_user.get("_id"))
+            for f in store_franchisees:
+                if str(f.get("_id")) != cur_id:
+                    franchisees.append(f)
         else:
-            franchisees = await db.users.find({
-                "role": models.UserRole.FRANCHISEE.value,
-                "$or": [
-                    {"franchise_code": franchise_code},
-                    {"franchise_codes": franchise_code}
-                ]
-            }).to_list(length=None)
+            franchisees = store_franchisees
 
         if franchisees:
             now = datetime.utcnow()
             is_access_valid = False
+            granting_account = None
             for f in franchisees:
                 if f.get("is_lifetime_free"):
                     is_access_valid = True
+                    granting_account = f
                     break
-                free_access_until = f.get("free_access_until")
-                subscription_valid_until = f.get("subscription_valid_until")
-                is_premium = f.get("is_subscription_active", False) or f.get("isPremium", False)
+                free_access_until = _coerce_utc_naive(f.get("free_access_until"))
+                subscription_valid_until = _coerce_utc_naive(f.get("subscription_valid_until"))
+                is_premium = bool(f.get("is_subscription_active", False) or f.get("isPremium", False))
+                status_reason = str(f.get("subscription_status_reason") or "").upper()
 
                 has_free_access = bool(free_access_until and free_access_until > now)
-                has_valid_subscription = bool(is_premium and subscription_valid_until and subscription_valid_until > now)
+                has_valid_subscription = bool(
+                    (subscription_valid_until and subscription_valid_until > now and (is_premium or status_reason == "CANCELLATION"))
+                    or (is_premium and subscription_valid_until is None)
+                )
                 if has_free_access or has_valid_subscription:
                     is_access_valid = True
+                    granting_account = f
                     break
+
+            if is_access_valid and role == models.UserRole.FRANCHISEE.value and granting_account is not None and granting_account is not current_user:
+                # Uzupełnij w pamięci pola prezentacyjne profilu z konta udzielającego licencji na sklepie
+                if granting_account.get("is_lifetime_free") and not current_user.get("is_lifetime_free"):
+                    current_user["is_lifetime_free"] = True
+                if granting_account.get("is_subscription_active") or granting_account.get("isPremium"):
+                    current_user["is_subscription_active"] = True
+                    current_user["isPremium"] = True
+                if not current_user.get("subscription_plan") and granting_account.get("subscription_plan"):
+                    current_user["subscription_plan"] = granting_account.get("subscription_plan")
+                if not current_user.get("subscription_valid_until") and granting_account.get("subscription_valid_until"):
+                    current_user["subscription_valid_until"] = granting_account.get("subscription_valid_until")
+                if not current_user.get("free_access_until") and granting_account.get("free_access_until"):
+                    current_user["free_access_until"] = granting_account.get("free_access_until")
 
             if not is_access_valid:
                 current_user["subscription_expired"] = True

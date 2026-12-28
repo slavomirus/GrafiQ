@@ -465,7 +465,9 @@ class UserResponse(UserBase):
     employment_start_date: Optional[datetime] = None
     agreements: Optional[Agreements] = None
     free_access_until: Optional[datetime] = None
+    subscription_valid_until: Optional[datetime] = None
     is_subscription_active: Optional[bool] = False
+    isPremium: Optional[bool] = False
     subscription_plan: Optional[str] = None
     is_lifetime_free: Optional[bool] = False
     subscription_expired: Optional[bool] = False

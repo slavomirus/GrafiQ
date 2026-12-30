@@ -594,6 +594,7 @@ class ScheduleDayResponse(BaseModel):
 class ScheduleResponse(BaseModel):
     id: Optional[PyObjectId] = Field(default=None, alias="_id", serialization_alias="_id")
     franchise_code: str
+    store_name: Optional[str] = None
     start_date: date
     end_date: date
     schedule: Dict[str, Any]
@@ -749,6 +750,10 @@ class ReportItem(BaseModel):
     start_time: Union[time, str]
     end_time: Union[time, str]
     hours: float
+    franchise_code: Optional[str] = None
+    store_id: Optional[str] = None
+    store_name: Optional[str] = None
+    shift_name: Optional[str] = None
 
     class Config(MongoConfig):
         pass

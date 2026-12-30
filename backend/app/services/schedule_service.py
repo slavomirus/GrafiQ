@@ -952,9 +952,50 @@ async def delete_published_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase
 
     return {"detail": "Opublikowany grafik został pomyślnie usunięty."}
 
+def _format_store_name(store_doc: Optional[dict], franchise_code: str) -> str:
+    if store_doc and isinstance(store_doc, dict):
+        street = str(store_doc.get("street") or "").strip()
+        building = str(store_doc.get("building_number") or "").strip()
+        city = str(store_doc.get("city") or "").strip()
+        if street and building:
+            return f"ul. {street} {building}"
+        if street:
+            return f"ul. {street}"
+        if city:
+            return f"{city} ({franchise_code})"
+    return franchise_code
+
+
 async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, current_user: dict, month: Optional[int] = None, year: Optional[int] = None) -> List[dict]:
-    franchise_code = current_user.get("franchise_code")
-    query = {"franchise_code": franchise_code, "is_published": True}
+    store_codes: List[str] = []
+    seen_codes = set()
+
+    def _add_code(code: Optional[Any]):
+        if not code:
+            return
+        code_str = str(code).strip()
+        if code_str and code_str not in seen_codes:
+            seen_codes.add(code_str)
+            store_codes.append(code_str)
+
+    _add_code(current_user.get("franchise_code"))
+    for fc in (current_user.get("franchise_codes") or []):
+        _add_code(fc)
+
+    user_id_raw = current_user.get("_id")
+    if user_id_raw is not None:
+        user_id_str = str(user_id_raw)
+        user_id_variants: List[Any] = [user_id_str]
+        if ObjectId.is_valid(user_id_str):
+            user_id_variants.append(ObjectId(user_id_str))
+        assigned_fcs = await db.schedule.distinct("franchise_code", {"user_id": {"$in": user_id_variants}})
+        for fc in (assigned_fcs or []):
+            _add_code(fc)
+
+    if not store_codes:
+        return []
+
+    query: Dict[str, Any] = {"franchise_code": {"$in": store_codes}, "is_published": True}
 
     if month and year:
         last_day = calendar.monthrange(year, month)[1]
@@ -966,10 +1007,24 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
     schedules_cursor = db.schedules.find(query, sort=[("start_date", 1)])
     schedules = await schedules_cursor.to_list(length=None)
 
-    if not schedules: return []
+    if not schedules:
+        return []
 
-    users = await db.users.find({"franchise_code": franchise_code}).to_list(length=None)
+    users = await db.users.find({
+        "$or": [
+            {"franchise_code": {"$in": store_codes}},
+            {"franchise_codes": {"$in": store_codes}},
+        ]
+    }).to_list(length=None)
     user_map = {str(u["_id"]): u for u in users}
+
+    stores = await db.stores.find({"franchise_code": {"$in": store_codes}}).to_list(length=None)
+    store_name_map: Dict[str, str] = {}
+    for s in stores:
+        fc = str(s.get("franchise_code") or "").strip()
+        if fc:
+            store_name_map[fc] = _format_store_name(s, fc)
+
     result_list = []
 
     for schedule in schedules:
@@ -977,12 +1032,17 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
         schedule["id"] = schedule["_id"]
         if "status" not in schedule or not schedule["status"]:
             schedule["status"] = "published"
-        
-        await enrich_schedule_data(db, franchise_code, schedule)
-        
+
+        sched_fc = str(schedule.get("franchise_code") or (store_codes[0] if store_codes else "")).strip()
+        sched_store_name = store_name_map.get(sched_fc, sched_fc)
+        schedule["franchise_code"] = sched_fc
+        schedule["store_name"] = sched_store_name
+
+        await enrich_schedule_data(db, sched_fc, schedule)
+
         shifts_by_date = {}
         schedule_data = schedule.get("schedule", {})
-        
+
         for date_str, day_schedule in schedule_data.items():
             shifts_list = []
             if isinstance(day_schedule, dict):
@@ -1005,15 +1065,18 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
                                 emp_end = (emp.get("end_time") if isinstance(emp, dict) else None) or end_iso
                                 raw_id = f"{schedule['id']}:{date_str}:{shift_name}:{user_id}"
                                 shift_id = base64.b64encode(raw_id.encode('utf-8')).decode('utf-8')
-                                
+
                                 shift_obj = {
                                     "shift_id": shift_id,
                                     "user_id": user_id,
                                     "shift_type": shift_name,
                                     "start_time": emp_start,
-                                    "end_time": emp_end
+                                    "end_time": emp_end,
+                                    "franchise_code": sched_fc,
+                                    "store_id": sched_fc,
+                                    "store_name": sched_store_name,
                                 }
-                                
+
                                 if user_id in user_map:
                                     user = user_map[user_id]
                                     shift_obj["first_name"] = user.get("first_name", "")
@@ -1028,13 +1091,13 @@ async def get_employee_schedule(db: motor.motor_asyncio.AsyncIOMotorDatabase, cu
                                         "lastName": shift_obj["last_name"]
                                     }
                                     shift_obj["user"] = shift_obj["employee"]
-                                    
+
                                 shifts_list.append(shift_obj)
             shifts_by_date[date_str] = shifts_list
-        
+
         schedule["shifts_by_date"] = shifts_by_date
         result_list.append(schedule)
-    
+
     return result_list
 
 async def update_draft_shift(db, draft_id, shift_data, current_user):

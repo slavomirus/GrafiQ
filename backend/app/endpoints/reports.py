@@ -5,10 +5,12 @@ from typing import List, Optional
 import logging
 import motor.motor_asyncio
 from bson import ObjectId
+import holidays
 
 from ..database import get_db
 from ..dependencies import get_current_admin_user, get_current_active_user, get_current_user_query
 from .. import schemas, models
+from ..services.schedule_service import _format_store_name
 from ..services.pdf_service import (
     generate_hours_report_pdf, 
     generate_employee_hours_report_pdf, 
@@ -38,9 +40,8 @@ async def get_hours_report(
         if current_user["role"] == models.UserRole.EMPLOYEE.value:
             if user_id and user_id != str(current_user["_id"]):
                 raise HTTPException(status_code=403, detail="Brak dostępu do danych innych pracowników.")
-            # Pracownik może widzieć tylko swoje dane
+            # Pracownik może widzieć tylko swoje dane (ze wszystkich przypisanych sklepów, chyba że podano jawny franchise_code)
             user_id = str(current_user["_id"])
-            franchise_code = current_user.get("franchise_code")
         else:
             # Dla admina/franchisee, upewnijmy się że franchise_code jest ustawiony (zabezpieczenie)
             if not franchise_code and current_user["role"] == models.UserRole.FRANCHISEE.value:
@@ -84,6 +85,28 @@ async def get_hours_report(
         users = await db.users.find({"_id": {"$in": user_ids}}).to_list(length=None)
         user_dict = {str(user["_id"]): user for user in users}
 
+        # Pobranie nazw sklepów dla wyników raportu (multi-store)
+        all_fcs = set()
+        for s in schedules:
+            if s.get("franchise_code"):
+                all_fcs.add(str(s["franchise_code"]).strip())
+        for u in user_dict.values():
+            if u.get("franchise_code"):
+                all_fcs.add(str(u["franchise_code"]).strip())
+            for fc in (u.get("franchise_codes") or []):
+                if fc:
+                    all_fcs.add(str(fc).strip())
+        if franchise_code:
+            all_fcs.add(str(franchise_code).strip())
+
+        store_name_map = {}
+        if all_fcs:
+            store_docs = await db.stores.find({"franchise_code": {"$in": list(all_fcs)}}).to_list(length=None)
+            for st in store_docs:
+                fc_key = str(st.get("franchise_code") or "").strip()
+                if fc_key:
+                    store_name_map[fc_key] = _format_store_name(st, fc_key)
+
         report_data = []
         for s in schedules:
             user_info = user_dict.get(str(s.get("user_id")))
@@ -113,6 +136,8 @@ async def get_hours_report(
                     # Konwersja czasu na string dla Pydantic model (zgodnie ze schematem)
                     start_str = start_time.strftime('%H:%M:%S') if hasattr(start_time, 'strftime') else str(start_time)
                     end_str = end_time.strftime('%H:%M:%S') if hasattr(end_time, 'strftime') else str(end_time)
+                    s_fc = s.get("franchise_code") or user_info.get("franchise_code")
+                    s_fc_str = str(s_fc).strip() if s_fc else None
 
                     report_data.append({
                         "user_id": str(s['user_id']),
@@ -122,8 +147,85 @@ async def get_hours_report(
                         "start_time": start_str,
                         "end_time": end_str,
                         "hours": round(duration, 2),
+                        "franchise_code": s_fc_str,
+                        "store_id": s_fc_str,
+                        "store_name": store_name_map.get(s_fc_str, s_fc_str) if s_fc_str else None,
                         "shift_name": s.get("shift_name", "")
                     })
+
+        # Dolicz godziny urlopu / L4 (8h * etat w dni robocze) dla pracowników UOP
+        target_uids_for_leaves = []
+        if user_id:
+            target_uids_for_leaves = [ObjectId(user_id), user_id] if ObjectId.is_valid(user_id) else [user_id]
+        elif franchise_code:
+            target_uids_for_leaves = franchise_user_ids + [str(uid) for uid in franchise_user_ids]
+
+        if target_uids_for_leaves:
+            pl_holidays = holidays.Poland(years=list({start_date.year, end_date.year}))
+            existing_dates_by_user = {(item["user_id"], item["date"].date()) for item in report_data}
+            vacs = await db.vacations.find({
+                "user_id": {"$in": target_uids_for_leaves},
+                "status": {"$in": ["approved", "APPROVED", models.VacationStatus.APPROVED.value]},
+                "start_date": {"$lte": datetime.combine(end_date, time.max)},
+                "end_date": {"$gte": datetime.combine(start_date, time.min)},
+            }).to_list(length=None)
+
+            # Upewnij się, że mamy dane użytkowników dla urlopowiczów
+            vac_uids = [ObjectId(str(v["user_id"])) for v in vacs if ObjectId.is_valid(str(v.get("user_id")))]
+            if vac_uids:
+                extra_users = await db.users.find({"_id": {"$in": vac_uids}}).to_list(length=None)
+                for eu in extra_users:
+                    user_dict.setdefault(str(eu["_id"]), eu)
+
+            # Dociągnij nazwy ewentualnych dodatkowych sklepów z urlopów
+            missing_vac_fcs = set()
+            for v in vacs:
+                uid_str = str(v.get("user_id"))
+                u_info = user_dict.get(uid_str) or {}
+                v_fc = v.get("franchise_code") or u_info.get("franchise_code")
+                if v_fc:
+                    v_fc_str = str(v_fc).strip()
+                    if v_fc_str and v_fc_str not in store_name_map:
+                        missing_vac_fcs.add(v_fc_str)
+            if missing_vac_fcs:
+                extra_stores = await db.stores.find({"franchise_code": {"$in": list(missing_vac_fcs)}}).to_list(length=None)
+                for st in extra_stores:
+                    fc_key = str(st.get("franchise_code") or "").strip()
+                    if fc_key:
+                        store_name_map[fc_key] = _format_store_name(st, fc_key)
+
+            for v in vacs:
+                uid_str = str(v.get("user_id"))
+                u_info = user_dict.get(uid_str)
+                if not u_info:
+                    continue
+                c_type = str(u_info.get("contract_type", "")).lower().strip()
+                if c_type not in ("uop", "umowa o pracę", "umowa o prace", models.ContractType.UOP.value.lower()):
+                    continue
+                fte = float(u_info.get("fte") or 1.0)
+                v_fc = v.get("franchise_code") or u_info.get("franchise_code")
+                v_fc_str = str(v_fc).strip() if v_fc else None
+                v_s = v["start_date"].date() if isinstance(v["start_date"], datetime) else date.fromisoformat(str(v["start_date"])[:10])
+                v_e = v["end_date"].date() if isinstance(v["end_date"], datetime) else date.fromisoformat(str(v["end_date"])[:10])
+                cur_d = max(start_date, v_s)
+                end_d = min(end_date, v_e)
+                while cur_d <= end_d:
+                    if cur_d.weekday() < 5 and cur_d not in pl_holidays and (uid_str, cur_d) not in existing_dates_by_user:
+                        existing_dates_by_user.add((uid_str, cur_d))
+                        report_data.append({
+                            "user_id": uid_str,
+                            "first_name": u_info.get("first_name", ""),
+                            "last_name": u_info.get("last_name", ""),
+                            "date": datetime.combine(cur_d, time.min),
+                            "start_time": "08:00:00",
+                            "end_time": "16:00:00",
+                            "hours": round(8.0 * fte, 2),
+                            "franchise_code": v_fc_str,
+                            "store_id": v_fc_str,
+                            "store_name": store_name_map.get(v_fc_str, v_fc_str) if v_fc_str else None,
+                            "shift_name": "Urlop",
+                        })
+                    cur_d += timedelta(days=1)
 
         return report_data
     except HTTPException as he:
